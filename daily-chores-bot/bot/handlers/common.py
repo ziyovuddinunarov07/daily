@@ -1,0 +1,164 @@
+"""Common commands (/start, /help, /sync) and access/registration middleware."""
+
+from __future__ import annotations
+
+import html
+import logging
+from datetime import datetime
+from typing import Any, Awaitable, Callable
+
+from aiogram import BaseMiddleware, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, Message, TelegramObject
+
+from bot.config import Config
+from bot.formatter import format_help, format_welcome
+from bot.keyboards import main_reply_keyboard, welcome_inline_keyboard
+from bot.models import DaySummary
+from bot.services import sync_user_day, sync_user_recent_history
+from bot.sheets import GoogleSheetClient
+from bot.storage import Storage
+
+logger = logging.getLogger(__name__)
+router = Router(name="common")
+
+
+class AccessAndUserMiddleware(BaseMiddleware):
+    """Enforce optional ALLOWED_CHAT_IDS and keep active users registered in SQLite."""
+
+    def __init__(self, config: Config, storage: Storage) -> None:
+        self.config = config
+        self.storage = storage
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        chat_id: int | None = None
+        username = ""
+        first_name = ""
+
+        if isinstance(event, Message):
+            chat_id = event.chat.id
+            if event.from_user:
+                username = event.from_user.username or ""
+                first_name = event.from_user.first_name or ""
+        elif isinstance(event, CallbackQuery):
+            if event.message:
+                chat_id = event.message.chat.id
+            elif event.from_user:
+                chat_id = event.from_user.id
+            if event.from_user:
+                username = event.from_user.username or ""
+                first_name = event.from_user.first_name or ""
+
+        if chat_id is not None:
+            if self.config.allowed_chat_ids and chat_id not in self.config.allowed_chat_ids:
+                if isinstance(event, CallbackQuery):
+                    await event.answer("⛔ Unauthorized.", show_alert=True)
+                elif isinstance(event, Message):
+                    await event.answer(
+                        "⛔ This bot is private. Access is restricted to authorized users."
+                    )
+                return None
+
+            user_settings = self.storage.upsert_user(
+                chat_id,
+                username=username,
+                first_name=first_name,
+                default_checkin_hour=self.config.checkin_hour,
+                default_checkin_minute=self.config.checkin_minute,
+            )
+            data["user_settings"] = user_settings
+
+        return await handler(event, data)
+
+
+@router.message(CommandStart())
+async def cmd_start(
+    message: Message,
+    config: Config,
+    storage: Storage,
+    sheets: GoogleSheetClient,
+) -> None:
+    now = datetime.now(config.tz)
+    today = now.date()
+
+    # Sync recent days so /stats works immediately on first start
+    await sync_user_recent_history(sheets, storage, message.chat.id, today, days=31, force=True)
+    sync_res = await sync_user_day(sheets, storage, message.chat.id, today, force=False)
+
+    summary = DaySummary(
+        task_date=today,
+        total=len(sync_res.tasks),
+        completed=sum(1 for t in sync_res.tasks if t.done),
+        pending=sum(1 for t in sync_res.tasks if not t.done),
+        tasks=sync_res.tasks,
+    )
+    user = storage.get_user(message.chat.id)
+    checkin_str = (
+        f"{user.checkin_hour:02d}:{user.checkin_minute:02d}"
+        if user
+        else f"{config.checkin_hour:02d}:{config.checkin_minute:02d}"
+    )
+
+    text = format_welcome(
+        first_name=message.from_user.first_name if message.from_user else "",
+        summary=summary,
+        tz_name=config.timezone_name,
+        checkin_time=checkin_str,
+        chat_id=message.chat.id,
+        from_cache=sync_res.from_cache,
+    )
+    # Send persistent reply keyboard first or attach inline keyboard on welcome
+    await message.answer(
+        "🟢 <b>Daily Chores Bot Ready</b>",
+        reply_markup=main_reply_keyboard(),
+    )
+    await message.answer(
+        text,
+        reply_markup=welcome_inline_keyboard(today, config.sheet_edit_url),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message, config: Config, storage: Storage) -> None:
+    user = storage.get_user(message.chat.id)
+    checkin_str = (
+        f"{user.checkin_hour:02d}:{user.checkin_minute:02d}"
+        if user
+        else f"{config.checkin_hour:02d}:{config.checkin_minute:02d}"
+    )
+    await message.answer(
+        format_help(checkin_str, config.timezone_name),
+        reply_markup=main_reply_keyboard(),
+    )
+
+
+@router.message(Command("sync"))
+async def cmd_sync(
+    message: Message,
+    config: Config,
+    storage: Storage,
+    sheets: GoogleSheetClient,
+) -> None:
+    today = datetime.now(config.tz).date()
+    ok, err = await sync_user_recent_history(
+        sheets, storage, message.chat.id, today, days=31, force=True
+    )
+    summary = storage.get_day_summary(message.chat.id, today)
+    if ok:
+        await message.answer(
+            f"🔄 <b>Google Sheet synced!</b>\n"
+            f"Today (<code>{today.day}.{today.month:02d}</code>): "
+            f"<b>{summary.completed}/{summary.total}</b> tasks tracked."
+        )
+    else:
+        await message.answer(
+            f"⚠️ <b>Could not reach Google Sheet right now.</b>\n"
+            f"Using cached tasks ({summary.completed}/{summary.total} today).\n"
+            f"<i>Reason: {html.escape(str(err))}</i>"
+        )

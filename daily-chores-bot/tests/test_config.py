@@ -1,0 +1,55 @@
+"""Unit tests for configuration parsing and validation."""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from bot.config import extract_sheet_id_and_gid, load_config, parse_checkin_time
+
+
+class ConfigTests(unittest.TestCase):
+    def test_extract_sheet_id_and_gid(self) -> None:
+        url = "https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit?usp=sharing#gid=12345"
+        sheet_id, gid = extract_sheet_id_and_gid(url)
+        self.assertEqual(sheet_id, "1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A")
+        self.assertEqual(gid, "12345")
+
+        raw_id, raw_gid = extract_sheet_id_and_gid("1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A")
+        self.assertEqual(raw_id, "1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A")
+        self.assertIsNone(raw_gid)
+
+    def test_parse_checkin_time(self) -> None:
+        self.assertEqual(parse_checkin_time("23:30"), (23, 30))
+        with self.assertRaises(ValueError):
+            parse_checkin_time("25:00")
+        with self.assertRaises(ValueError):
+            parse_checkin_time("invalid")
+
+    def test_load_config_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=999:abc\n"
+                "GOOGLE_SHEET_URL=https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit\n"
+                "TIMEZONE=Asia/Tashkent\n"
+                "CHECKIN_TIME=23:30\n"
+                "ALLOWED_CHAT_IDS=111, 222\n",
+                encoding="utf-8",
+            )
+            old_keys = {k: os.environ.pop(k, None) for k in ("TELEGRAM_BOT_TOKEN", "GOOGLE_SHEET_URL", "TIMEZONE", "CHECKIN_TIME", "ALLOWED_CHAT_IDS")}
+            try:
+                cfg = load_config(env_file)
+                self.assertEqual(cfg.bot_token, "999:abc")
+                self.assertEqual(cfg.sheet_id, "1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A")
+                self.assertEqual(cfg.checkin_hour, 23)
+                self.assertEqual(cfg.checkin_minute, 30)
+                self.assertEqual(cfg.allowed_chat_ids, frozenset({111, 222}))
+            finally:
+                for k, v in old_keys.items():
+                    if v is not None:
+                        os.environ[k] = v
+
+
+if __name__ == "__main__":
+    unittest.main()

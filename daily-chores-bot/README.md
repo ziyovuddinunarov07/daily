@@ -1,0 +1,53 @@
+# Daily Chores Telegram Bot
+
+A Telegram assistant (`@dailyroutezzbot`) connected to your **Google Sheets** daily planner.
+
+## Key Features
+- **Live Google Sheet Sync**: Reads your `Daily Chores` tab directly (`Day`, `Task / Activity`, `Category`, `Done`) with automatic retries and SQLite cache fallback.
+- **Hourly Task Briefings**: Sends your remaining tasks at the top of every hour (`:00`) with progress bars, category icons, quick-tick actions, and snooze controls.
+- **23:30 Daily Check-In**: Sends an interactive checklist at `23:30` (`Asia/Tashkent` by default) so you can tap buttons (`⬜` ↔ `✅`) to tick off everything you accomplished that day, plus sleep/wake recovery if your PC slept past `23:30`.
+- **Smart State Preservation**: Ticks made in Telegram persist across sheet syncs while still picking up manual checkbox changes you make in Google Sheets.
+- **Analytics & Streaks**: `/stats` displays your current productive streak, 7-day completion breakdown, and category performance.
+- **Full Self-Serve Settings**: Toggle hourly reminders, active hours window (`24/7`, `07–23`, `08–22`, `09–21`), check-in time, empty-day alert behavior, and 2-hour snooze directly from Telegram (`/settings`).
+
+## Quick Start
+
+1. Verify `.env` contains your `TELEGRAM_BOT_TOKEN` and `GOOGLE_SHEET_URL`.
+2. Start the bot:
+   - Double-click **`run_bot.bat`**, or run in terminal:
+     ```powershell
+     python -m bot.main
+     ```
+3. Open **@dailyroutezzbot** in Telegram and press **Start** (`/start`).
+   - Your Telegram Chat ID is shown on `/start` and in `/settings`.
+   - *(Recommended for privacy)* Put your numeric Chat ID into `ALLOWED_CHAT_IDS=` inside `.env` and restart the bot so only you can access your tasks.
+
+## Telegram Commands
+| Command | Action |
+|---|---|
+| `/start` | Welcome dashboard, live sheet status, and preview buttons |
+| `/today` | View & tick today's chores interactively |
+| `/checkin` | Open the interactive daily check-in checklist |
+| `/day 4.12` | Inspect or tick chores for any specific date |
+| `/stats` | 7-day history, category breakdown, and streak |
+| `/sync` | Force refresh from Google Sheets |
+| `/settings` | Tune schedule window, check-in time, empty-day alerts, and snooze |
+| `/help` | Quick reference guide |
+
+## Optional: Auto-Start on Windows Login
+Run from PowerShell inside this folder:
+```powershell
+.\install_autostart.ps1
+Start-ScheduledTask -TaskName "DailyChoresTelegramBot"
+```
+
+## Optional: 2-Way Sync (Tick in Telegram → Updates Google Sheet)
+Reading from your Google Sheet works out of the box with no Google credentials. If you also want tapping `✅` in Telegram to check the `Done` box inside Google Sheets:
+1. Open your Google Sheet → **Extensions → Apps Script**.
+2. Paste `apps_script/Code.gs`, set `SECRET_TOKEN`, and deploy as a **Web app** (*Execute as: Me*, *Who has access: Anyone*).
+3. Set `GOOGLE_APPS_SCRIPT_URL` and `GOOGLE_APPS_SCRIPT_SECRET` in `.env` and restart the bot.
+
+## Running Tests
+```powershell
+python -W error -m unittest discover -s tests -v
+```

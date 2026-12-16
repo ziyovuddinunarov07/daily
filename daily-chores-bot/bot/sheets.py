@@ -1,0 +1,292 @@
+"""Google Sheets CSV parser, live async fetcher, and optional 2-way write-back."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import logging
+import re
+import time
+from datetime import date, datetime
+from typing import Iterable
+
+import httpx
+
+from bot.models import SheetTask
+
+logger = logging.getLogger(__name__)
+
+_DOT_DM_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})$")
+_DOT_DMY_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$")
+_SLASH_DM_RE = re.compile(r"^(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$")
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+
+_MONTH_FORMATS = (
+    "%d %b %Y",
+    "%d %B %Y",
+    "%b %d %Y",
+    "%B %d %Y",
+    "%d-%b-%Y",
+    "%d-%B-%Y",
+)
+_YEARLESS_MONTH_FORMATS = (
+    "%d %b",
+    "%d %B",
+    "%b %d",
+    "%B %d",
+    "%d-%b",
+    "%d-%B",
+)
+
+_TRUE_VALUES = {"true", "yes", "1", "done", "y", "x", "✓", "✅"}
+
+
+def _resolve_year(month: int, reference_date: date) -> int:
+    """Resolve yearless dates cleanly across Dec/Jan boundaries."""
+    if month == 12 and reference_date.month == 1:
+        return reference_date.year - 1
+    if month == 1 and reference_date.month == 12:
+        return reference_date.year + 1
+    return reference_date.year
+
+
+def _normalize_year(year: int) -> int:
+    return 2000 + year if year < 100 else year
+
+
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def parse_sheet_date(raw: str, reference_date: date) -> date | None:
+    """Parse common Google Sheet date cell formats relative to reference_date."""
+    text = raw.strip()
+    if not text:
+        return None
+
+    if m := _ISO_DATE_RE.match(text):
+        return _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+    if m := _DOT_DMY_RE.match(text):
+        day, month, year = int(m.group(1)), int(m.group(2)), _normalize_year(int(m.group(3)))
+        return _safe_date(year, month, day)
+
+    if m := _DOT_DM_RE.match(text):
+        day, month = int(m.group(1)), int(m.group(2))
+        return _safe_date(_resolve_year(month, reference_date), month, day)
+
+    if m := _SLASH_DM_RE.match(text):
+        first, second = int(m.group(1)), int(m.group(2))
+        year_raw = m.group(3)
+        # Prefer day-first (matches D.MM convention), fallback if second > 12
+        day, month = (second, first) if second > 12 and first <= 12 else (first, second)
+        year = _normalize_year(int(year_raw)) if year_raw else _resolve_year(month, reference_date)
+        return _safe_date(year, month, day)
+
+    cleaned = re.sub(r"[,\s]+", " ", text).strip()
+    for fmt in _MONTH_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt).date()
+        except ValueError:
+            continue
+
+    for fmt in _YEARLESS_MONTH_FORMATS:
+        try:
+            # Parse with a leap year so '29 Feb' succeeds without Python 3.15 deprecation warnings
+            parsed = datetime.strptime(f"{cleaned} 2024", f"{fmt} %Y")
+            return _safe_date(_resolve_year(parsed.month, reference_date), parsed.month, parsed.day)
+        except ValueError:
+            continue
+
+    return None
+
+
+def parse_bool_cell(raw: str) -> bool:
+    """Convert a Google Sheet checkbox/boolean cell into a Python bool."""
+    return raw.strip().lower() in _TRUE_VALUES
+
+
+def _find_column_indices(header: Iterable[str]) -> tuple[int, int, int | None, int | None]:
+    """Detect column indices from header row with sensible fallbacks."""
+    normalized = [col.strip().lower() for col in header]
+
+    def find_first(candidates: tuple[str, ...]) -> int | None:
+        for idx, name in enumerate(normalized):
+            if any(cand == name or cand in name for cand in candidates):
+                return idx
+        return None
+
+    day_idx = find_first(("day", "date"))
+    task_idx = find_first(("task / activity", "task", "activity", "chore", "work", "todo"))
+    cat_idx = find_first(("category", "tag", "group", "type"))
+    done_idx = find_first(("done", "status", "completed", "check"))
+
+    return (
+        day_idx if day_idx is not None else 0,
+        task_idx if task_idx is not None else 1,
+        cat_idx if cat_idx is not None else (2 if len(normalized) > 2 else None),
+        done_idx if done_idx is not None else (3 if len(normalized) > 3 else None),
+    )
+
+
+def parse_sheet_csv(csv_text: str, reference_date: date) -> list[SheetTask]:
+    """Parse Google Sheet CSV text into a list of SheetTask records."""
+    stripped = csv_text.lstrip("\ufeff")
+    if not stripped.strip():
+        return []
+
+    rows = list(csv.reader(io.StringIO(stripped)))
+    if not rows:
+        return []
+
+    day_idx, task_idx, cat_idx, done_idx = _find_column_indices(rows[0])
+    tasks: list[SheetTask] = []
+    last_seen_date: date | None = None
+
+    for row_num, row in enumerate(rows[1:], start=2):
+        day_cell = row[day_idx].strip() if day_idx < len(row) else ""
+        parsed_date = parse_sheet_date(day_cell, reference_date) if day_cell else last_seen_date
+        if parsed_date is not None:
+            last_seen_date = parsed_date
+        else:
+            continue
+
+        title = row[task_idx].strip() if task_idx < len(row) else ""
+        if not title:
+            continue
+
+        category = row[cat_idx].strip() if (cat_idx is not None and cat_idx < len(row)) else ""
+        done_raw = row[done_idx] if (done_idx is not None and done_idx < len(row)) else ""
+        tasks.append(
+            SheetTask(
+                task_date=parsed_date,
+                row_number=row_num,
+                title=title,
+                category=category,
+                sheet_done=parse_bool_cell(done_raw),
+            )
+        )
+
+    return tasks
+
+
+class GoogleSheetClient:
+    """Resilient async client for fetching tasks from Google Sheets CSV export."""
+
+    def __init__(
+        self,
+        csv_export_url: str,
+        apps_script_url: str | None = None,
+        apps_script_secret: str | None = None,
+        cache_ttl_seconds: float = 15.0,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self.csv_export_url = csv_export_url
+        self.apps_script_url = apps_script_url
+        self.apps_script_secret = apps_script_secret
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self.timeout_seconds = timeout_seconds
+
+        self._lock = asyncio.Lock()
+        self._cached_tasks: list[SheetTask] | None = None
+        self._cached_at: float = 0.0
+        self._cached_ref_date: date | None = None
+        self._client: httpx.AsyncClient | None = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=httpx.Timeout(self.timeout_seconds),
+                headers={"User-Agent": "DailyChoresTelegramBot/1.0"},
+            )
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+
+    async def fetch_all_tasks(
+        self,
+        reference_date: date,
+        *,
+        force: bool = False,
+    ) -> list[SheetTask]:
+        """Fetch and parse all non-empty tasks from the Google Sheet."""
+        async with self._lock:
+            now = time.monotonic()
+            if (
+                not force
+                and self._cached_tasks is not None
+                and self._cached_ref_date == reference_date
+                and (now - self._cached_at) < self.cache_ttl_seconds
+            ):
+                return list(self._cached_tasks)
+
+            csv_text = await self._download_csv_with_retries()
+            tasks = parse_sheet_csv(csv_text, reference_date)
+            self._cached_tasks = tasks
+            self._cached_at = time.monotonic()
+            self._cached_ref_date = reference_date
+            return list(tasks)
+
+    async def _download_csv_with_retries(self, attempts: int = 3) -> str:
+        client = await self._get_client()
+        last_exc: Exception | None = None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                response = await client.get(self.csv_export_url)
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "").lower()
+                text = response.text
+                if "text/html" in content_type and "<html" in text[:200].lower():
+                    raise RuntimeError(
+                        "Google Sheet returned HTML login page instead of CSV. "
+                        "Make sure link sharing ('Anyone with the link can view') is enabled."
+                    )
+                return text
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Google Sheet fetch attempt %s/%s failed: %s", attempt, attempts, exc
+                )
+                if attempt < attempts:
+                    await asyncio.sleep(0.8 * attempt)
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def push_task_done(
+        self,
+        *,
+        row_number: int,
+        task_date: date,
+        title: str,
+        done: bool,
+    ) -> bool:
+        """Optionally write Done checkbox state back via Google Apps Script webhook."""
+        if not self.apps_script_url:
+            return False
+
+        payload = {
+            "secret": self.apps_script_secret or "",
+            "row_number": row_number,
+            "date": task_date.isoformat(),
+            "day_dot": f"{task_date.day}.{task_date.month:02d}",
+            "title": title,
+            "done": done,
+        }
+        try:
+            client = await self._get_client()
+            response = await client.post(self.apps_script_url, json=payload)
+            response.raise_for_status()
+            return True
+        except Exception as exc:
+            logger.warning("2-way Google Sheet write-back failed (non-fatal): %s", exc)
+            return False

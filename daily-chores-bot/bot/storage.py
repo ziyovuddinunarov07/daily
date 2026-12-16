@@ -1,0 +1,468 @@
+"""SQLite persistence layer for users, synced daily chores, stats, and notification logs."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from bot.models import ChoreTask, DaySummary, SheetTask, UserSettings
+
+
+class Storage:
+    """Thread-safe SQLite storage for bot state, task ticks, and notification idempotency."""
+
+    def __init__(self, db_path: Path, tz: ZoneInfo) -> None:
+        self.db_path = db_path
+        self.tz = tz
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def _now_iso(self) -> str:
+        return datetime.now(self.tz).isoformat(timespec="seconds")
+
+    def _init_schema(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA foreign_keys=ON;
+
+                CREATE TABLE IF NOT EXISTS users (
+                    chat_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    first_name TEXT NOT NULL DEFAULT '',
+                    hourly_enabled INTEGER NOT NULL DEFAULT 1,
+                    active_start_hour INTEGER NOT NULL DEFAULT 0,
+                    active_end_hour INTEGER NOT NULL DEFAULT 23,
+                    checkin_hour INTEGER NOT NULL DEFAULT 23,
+                    checkin_minute INTEGER NOT NULL DEFAULT 30,
+                    empty_day_mode TEXT NOT NULL DEFAULT 'once',
+                    notify_when_all_done INTEGER NOT NULL DEFAULT 0,
+                    snoozed_until TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    task_date TEXT NOT NULL,
+                    sheet_row INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    done INTEGER NOT NULL DEFAULT 0,
+                    sheet_done INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(chat_id) REFERENCES users(chat_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tasks_chat_date
+                    ON tasks(chat_id, task_date, is_active);
+
+                CREATE TABLE IF NOT EXISTS notification_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    notif_type TEXT NOT NULL,
+                    slot_key TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    UNIQUE(chat_id, notif_type, slot_key)
+                );
+                """
+            )
+
+    def _row_to_user(self, row: sqlite3.Row) -> UserSettings:
+        snoozed_raw = row["snoozed_until"]
+        snoozed_until = datetime.fromisoformat(snoozed_raw) if snoozed_raw else None
+        return UserSettings(
+            chat_id=int(row["chat_id"]),
+            username=row["username"],
+            first_name=row["first_name"],
+            hourly_enabled=bool(row["hourly_enabled"]),
+            active_start_hour=int(row["active_start_hour"]),
+            active_end_hour=int(row["active_end_hour"]),
+            checkin_hour=int(row["checkin_hour"]),
+            checkin_minute=int(row["checkin_minute"]),
+            empty_day_mode=row["empty_day_mode"],
+            notify_when_all_done=bool(row["notify_when_all_done"]),
+            snoozed_until=snoozed_until,
+            is_active=bool(row["is_active"]),
+        )
+
+    def _row_to_task(self, row: sqlite3.Row) -> ChoreTask:
+        return ChoreTask(
+            id=int(row["id"]),
+            chat_id=int(row["chat_id"]),
+            task_date=date.fromisoformat(row["task_date"]),
+            sheet_row=int(row["sheet_row"]),
+            title=row["title"],
+            category=row["category"],
+            done=bool(row["done"]),
+            sheet_done=bool(row["sheet_done"]),
+            is_active=bool(row["is_active"]),
+            updated_at=row["updated_at"],
+        )
+
+    def upsert_user(
+        self,
+        chat_id: int,
+        *,
+        username: str = "",
+        first_name: str = "",
+        default_checkin_hour: int = 23,
+        default_checkin_minute: int = 30,
+    ) -> UserSettings:
+        now = self._now_iso()
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT chat_id FROM users WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+            if existing:
+                self._conn.execute(
+                    """
+                    UPDATE users
+                    SET username = ?, first_name = ?, is_active = 1, updated_at = ?
+                    WHERE chat_id = ?
+                    """,
+                    (username, first_name, now, chat_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO users (
+                        chat_id, username, first_name,
+                        checkin_hour, checkin_minute,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chat_id,
+                        username,
+                        first_name,
+                        default_checkin_hour,
+                        default_checkin_minute,
+                        now,
+                        now,
+                    ),
+                )
+        user = self.get_user(chat_id)
+        assert user is not None
+        return user
+
+    def get_user(self, chat_id: int) -> UserSettings | None:
+        row = self._conn.execute(
+            "SELECT * FROM users WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+        return self._row_to_user(row) if row else None
+
+    def list_active_users(self) -> list[UserSettings]:
+        rows = self._conn.execute(
+            "SELECT * FROM users WHERE is_active = 1 ORDER BY created_at ASC"
+        ).fetchall()
+        return [self._row_to_user(r) for r in rows]
+
+    def update_user_settings(self, chat_id: int, **updates: object) -> UserSettings:
+        allowed_fields = {
+            "hourly_enabled",
+            "active_start_hour",
+            "active_end_hour",
+            "checkin_hour",
+            "checkin_minute",
+            "empty_day_mode",
+            "notify_when_all_done",
+            "snoozed_until",
+            "is_active",
+        }
+        filtered = {k: v for k, v in updates.items() if k in allowed_fields}
+        if not filtered:
+            user = self.get_user(chat_id)
+            if user is None:
+                raise KeyError(f"User {chat_id} not found")
+            return user
+
+        assignments: list[str] = []
+        params: list[object] = []
+        for key, value in filtered.items():
+            if isinstance(value, bool):
+                params.append(int(value))
+            elif isinstance(value, datetime):
+                params.append(value.isoformat(timespec="seconds"))
+            else:
+                params.append(value)
+            assignments.append(f"{key} = ?")
+
+        assignments.append("updated_at = ?")
+        params.append(self._now_iso())
+        params.append(chat_id)
+
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE users SET {', '.join(assignments)} WHERE chat_id = ?",
+                params,
+            )
+        user = self.get_user(chat_id)
+        assert user is not None
+        return user
+
+    def sync_day_tasks(
+        self,
+        chat_id: int,
+        task_date: date,
+        sheet_tasks: list[SheetTask],
+    ) -> list[ChoreTask]:
+        """Reconcile Google Sheet tasks for a date without losing Telegram ticks."""
+        date_str = task_date.isoformat()
+        day_sheet_tasks = [t for t in sheet_tasks if t.task_date == task_date]
+        now = self._now_iso()
+
+        with self._conn:
+            existing_rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE chat_id = ? AND task_date = ? ORDER BY sheet_row ASC, id ASC",
+                (chat_id, date_str),
+            ).fetchall()
+            existing = [self._row_to_task(r) for r in existing_rows]
+
+            by_row = {t.sheet_row: t for t in existing}
+            matched_ids: set[int] = set()
+
+            # Build normalized title pool for fallback matching if rows shifted
+            unmatched_by_title: dict[str, list[ChoreTask]] = {}
+            for item in existing:
+                unmatched_by_title.setdefault(item.title.strip().lower(), []).append(item)
+
+            # First pass: prefer exact (sheet_row) match when title matches or row was reused in place
+            assignments: list[tuple[SheetTask, ChoreTask | None]] = []
+            pending_sheet: list[SheetTask] = []
+
+            for st in day_sheet_tasks:
+                candidate = by_row.get(st.row_number)
+                if (
+                    candidate is not None
+                    and candidate.id not in matched_ids
+                    and candidate.title.strip().lower() == st.title.strip().lower()
+                ):
+                    matched_ids.add(candidate.id)
+                    assignments.append((st, candidate))
+                else:
+                    pending_sheet.append(st)
+
+            # Second pass: match by title (handles inserted/shifted rows)
+            still_pending: list[SheetTask] = []
+            for st in pending_sheet:
+                pool = [
+                    c
+                    for c in unmatched_by_title.get(st.title.strip().lower(), [])
+                    if c.id not in matched_ids
+                ]
+                if pool:
+                    candidate = pool[0]
+                    matched_ids.add(candidate.id)
+                    assignments.append((st, candidate))
+                else:
+                    still_pending.append(st)
+
+            # Third pass: same row edited in place (title changed on that row)
+            for st in still_pending:
+                candidate = by_row.get(st.row_number)
+                if candidate is not None and candidate.id not in matched_ids:
+                    matched_ids.add(candidate.id)
+                    assignments.append((st, candidate))
+                else:
+                    assignments.append((st, None))
+
+            # Apply updates and inserts
+            for st, match in assignments:
+                if match is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            chat_id, task_date, sheet_row, title, category,
+                            done, sheet_done, is_active, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                        """,
+                        (
+                            chat_id,
+                            date_str,
+                            st.row_number,
+                            st.title,
+                            st.category,
+                            int(st.sheet_done),
+                            int(st.sheet_done),
+                            now,
+                        ),
+                    )
+                else:
+                    # Preserve Telegram ticks unless Google Sheet checkbox changed
+                    new_done = match.done
+                    if st.sheet_done != match.sheet_done:
+                        new_done = st.sheet_done
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                        SET sheet_row = ?, title = ?, category = ?,
+                            done = ?, sheet_done = ?, is_active = 1, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            st.row_number,
+                            st.title,
+                            st.category,
+                            int(new_done),
+                            int(st.sheet_done),
+                            now,
+                            match.id,
+                        ),
+                    )
+
+            # Soft-deactivate rows cleared from the sheet
+            for item in existing:
+                if item.id not in matched_ids and item.is_active:
+                    self._conn.execute(
+                        "UPDATE tasks SET is_active = 0, updated_at = ? WHERE id = ?",
+                        (now, item.id),
+                    )
+
+        return self.get_day_tasks(chat_id, task_date)
+
+    def get_day_tasks(self, chat_id: int, task_date: date) -> list[ChoreTask]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE chat_id = ? AND task_date = ? AND is_active = 1
+            ORDER BY sheet_row ASC, id ASC
+            """,
+            (chat_id, task_date.isoformat()),
+        ).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    def get_day_summary(self, chat_id: int, task_date: date) -> DaySummary:
+        tasks = self.get_day_tasks(chat_id, task_date)
+        completed = sum(1 for t in tasks if t.done)
+        total = len(tasks)
+        return DaySummary(
+            task_date=task_date,
+            total=total,
+            completed=completed,
+            pending=total - completed,
+            tasks=tasks,
+        )
+
+    def get_task(self, chat_id: int, task_id: int) -> ChoreTask | None:
+        row = self._conn.execute(
+            "SELECT * FROM tasks WHERE chat_id = ? AND id = ? AND is_active = 1",
+            (chat_id, task_id),
+        ).fetchone()
+        return self._row_to_task(row) if row else None
+
+    def toggle_task(self, chat_id: int, task_id: int) -> ChoreTask | None:
+        task = self.get_task(chat_id, task_id)
+        if task is None:
+            return None
+        new_done = not task.done
+        with self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET done = ?, updated_at = ? WHERE id = ? AND chat_id = ?",
+                (int(new_done), self._now_iso(), task_id, chat_id),
+            )
+        return self.get_task(chat_id, task_id)
+
+    def set_all_tasks_done(
+        self, chat_id: int, task_date: date, *, done: bool = True
+    ) -> list[ChoreTask]:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE tasks SET done = ?, updated_at = ?
+                WHERE chat_id = ? AND task_date = ? AND is_active = 1
+                """,
+                (int(done), self._now_iso(), chat_id, task_date.isoformat()),
+            )
+        return self.get_day_tasks(chat_id, task_date)
+
+    def was_notified(self, chat_id: int, notif_type: str, slot_key: str) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM notification_log
+            WHERE chat_id = ? AND notif_type = ? AND slot_key = ?
+            """,
+            (chat_id, notif_type, slot_key),
+        ).fetchone()
+        return row is not None
+
+    def mark_notified(self, chat_id: int, notif_type: str, slot_key: str) -> bool:
+        """Record notification atomically. Returns True if newly recorded, False if duplicate."""
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO notification_log (chat_id, notif_type, slot_key, sent_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (chat_id, notif_type, slot_key, self._now_iso()),
+            )
+            return cursor.rowcount > 0
+
+    def get_period_summaries(
+        self, chat_id: int, end_date: date, days: int = 7
+    ) -> list[DaySummary]:
+        """Return DaySummary objects from oldest to newest for the trailing N days."""
+        start_date = end_date - timedelta(days=days - 1)
+        return [
+            self.get_day_summary(chat_id, start_date + timedelta(days=offset))
+            for offset in range(days)
+        ]
+
+    def get_streak_and_totals(self, chat_id: int, today: date) -> tuple[int, int, int]:
+        """Return (current_streak_days, total_completed_tasks, total_tracked_tasks)."""
+        rows = self._conn.execute(
+            """
+            SELECT task_date,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN done = 1 THEN 1 ELSE 0 END) AS completed
+            FROM tasks
+            WHERE chat_id = ? AND is_active = 1 AND task_date <= ?
+            GROUP BY task_date
+            ORDER BY task_date DESC
+            """,
+            (chat_id, today.isoformat()),
+        ).fetchall()
+
+        total_tasks = sum(int(r["total"]) for r in rows)
+        total_completed = sum(int(r["completed"] or 0) for r in rows)
+
+        by_date = {
+            date.fromisoformat(r["task_date"]): (int(r["total"]), int(r["completed"] or 0))
+            for r in rows
+        }
+
+        # Streak counts consecutive days with tasks where >= 1 task was completed
+        # (and today doesn't break the streak if it's still in progress).
+        streak = 0
+        cursor = today
+        if cursor in by_date:
+            t_total, t_done = by_date[cursor]
+            if t_total > 0 and t_done > 0:
+                streak += 1
+            cursor -= timedelta(days=1)
+        else:
+            cursor -= timedelta(days=1)
+
+        while cursor in by_date:
+            d_total, d_done = by_date[cursor]
+            if d_total == 0:
+                cursor -= timedelta(days=1)
+                continue
+            if d_done > 0:
+                streak += 1
+                cursor -= timedelta(days=1)
+            else:
+                break
+
+        return streak, total_completed, total_tasks
