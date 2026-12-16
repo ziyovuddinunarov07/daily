@@ -15,6 +15,9 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.types import BotCommand
 
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from bot.config import BASE_DIR, Config, load_config
 from bot.handlers import AccessAndUserMiddleware, setup_routers
 from bot.scheduler import ChoreScheduler
@@ -51,7 +54,7 @@ def configure_logging(log_level: str, log_dir: Path) -> None:
 
 def build_bot_session(config: Config) -> AiohttpSession:
     session = AiohttpSession(proxy=config.telegram_proxy)
-    if config.force_ipv4:
+    if config.force_ipv4 and config.telegram_proxy is None:
         session._connector_init["family"] = socket.AF_INET
     return session
 
@@ -106,6 +109,7 @@ async def run_bot(config: Config | None = None) -> None:
     try:
         me = await bot.get_me()
         logger.info("Connected to Telegram as @%s (id=%s)", me.username, me.id)
+        await bot.delete_webhook(drop_pending_updates=False)
         await register_bot_commands(bot)
         scheduler.start()
         await dp.start_polling(
