@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: daily-chores-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m bot.main
+    healthCheckPath: /healthz
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: GOOGLE_SHEET_URL
+        sync: false
+      - key: ALLOWED_CHAT_IDS
+        sync: false
+      - key: TIMEZONE
+        value: Asia/Tashkent
+      - key: CHECKIN_TIME
+        value: "23:30"
+      - key: FORCE_IPV4
+        value: "true"
+      - key: GOOGLE_APPS_SCRIPT_URL
+        sync: false
+      - key: GOOGLE_APPS_SCRIPT_SECRET
+        sync: false

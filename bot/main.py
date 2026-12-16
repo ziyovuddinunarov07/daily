@@ -20,6 +20,7 @@ if __package__ in {None, ""}:
 
 from bot.config import BASE_DIR, Config, load_config
 from bot.handlers import AccessAndUserMiddleware, setup_routers
+from bot.health import HealthServer
 from bot.scheduler import ChoreScheduler
 from bot.sheets import GoogleSheetClient
 from bot.storage import Storage
@@ -28,7 +29,6 @@ logger = logging.getLogger(__name__)
 
 
 def configure_logging(log_level: str, log_dir: Path) -> None:
-    log_dir.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter(
         "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
@@ -42,14 +42,18 @@ def configure_logging(log_level: str, log_dir: Path) -> None:
     console.setFormatter(formatter)
     root.addHandler(console)
 
-    file_handler = RotatingFileHandler(
-        log_dir / "bot.log",
-        maxBytes=2 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-    )
-    file_handler.setFormatter(formatter)
-    root.addHandler(file_handler)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_dir / "bot.log",
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        root.addHandler(file_handler)
+    except OSError as exc:
+        root.warning("File logging disabled (%s); logging to stdout only.", exc)
 
 
 def build_bot_session(config: Config) -> AiohttpSession:
@@ -77,7 +81,20 @@ async def run_bot(config: Config | None = None) -> None:
     cfg = config or load_config()
     configure_logging(cfg.log_level, BASE_DIR / "logs")
 
+    health_server: HealthServer | None = None
+    if cfg.health_port is not None:
+        health_server = HealthServer(host=cfg.health_host, port=cfg.health_port)
+
     storage = Storage(cfg.database_path, cfg.tz)
+    for allowed_id in sorted(cfg.allowed_chat_ids):
+        if storage.get_user(allowed_id) is None:
+            storage.upsert_user(
+                allowed_id,
+                default_checkin_hour=cfg.checkin_hour,
+                default_checkin_minute=cfg.checkin_minute,
+            )
+            logger.info("Pre-registered allowed chat_id=%s for scheduled alerts", allowed_id)
+
     sheets = GoogleSheetClient(
         csv_export_url=cfg.csv_export_url,
         apps_script_url=cfg.apps_script_url,
@@ -107,7 +124,11 @@ async def run_bot(config: Config | None = None) -> None:
     )
 
     try:
+        if health_server is not None:
+            await health_server.start()
         me = await bot.get_me()
+        if health_server is not None:
+            health_server.set_bot_username(me.username)
         logger.info("Connected to Telegram as @%s (id=%s)", me.username, me.id)
         await bot.delete_webhook(drop_pending_updates=False)
         await register_bot_commands(bot)
@@ -121,6 +142,8 @@ async def run_bot(config: Config | None = None) -> None:
         )
     finally:
         await scheduler.stop()
+        if health_server is not None:
+            await health_server.stop()
         await sheets.close()
         await bot.session.close()
         storage.close()

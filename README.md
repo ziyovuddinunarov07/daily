@@ -47,6 +47,19 @@ Reading from your Google Sheet works out of the box with no Google credentials. 
 2. Paste `apps_script/Code.gs`, set `SECRET_TOKEN`, and deploy as a **Web app** (*Execute as: Me*, *Who has access: Anyone*).
 3. Set `GOOGLE_APPS_SCRIPT_URL` and `GOOGLE_APPS_SCRIPT_SECRET` in `.env` and restart the bot.
 
+## Deploying on Render (Web Service)
+When deployed as a Render **Web Service**, Render sets `PORT` automatically and expects an open HTTP port. The bot detects `PORT` and starts a lightweight health-check server on `0.0.0.0:$PORT` (`/`, `/health`, `/healthz`) alongside Telegram polling.
+
+1. **Build Command**: `pip install -r requirements.txt`
+2. **Start Command**: `python -m bot.main`
+3. **Health Check Path**: `/healthz`
+4. **Environment Variables** (in Render Dashboard → *Environment*):
+   - `TELEGRAM_BOT_TOKEN`
+   - `GOOGLE_SHEET_URL`
+   - `ALLOWED_CHAT_IDS` *(strongly recommended on Render: pre-registers your Chat ID on container restarts so hourly & `23:30` alerts continue automatically after deploys)*
+   - `TIMEZONE` (`Asia/Tashkent`) and `CHECKIN_TIME` (`23:30`)
+5. **Render Free Tier Note**: Free Web Services spin down after 15 minutes without inbound HTTP requests. Add a free uptime monitor (such as UptimeRobot or cron-job.org) pinging `https://<your-service>.onrender.com/healthz` every 5–10 minutes to keep scheduled alerts active 24/7, and stop any local `run_bot.bat` process so only one instance polls Telegram at a time.
+
 ## Running Tests
 ```powershell
 python -W error -m unittest discover -s tests -v

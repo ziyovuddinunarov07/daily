@@ -70,6 +70,18 @@ def _parse_chat_ids(raw: str | None) -> frozenset[int]:
     return frozenset(result)
 
 
+def _parse_optional_port(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        port = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid PORT '{raw}'. Expected an integer between 1 and 65535.") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"PORT out of range: '{raw}'. Expected 1..65535.")
+    return port
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     """Immutable runtime configuration."""
@@ -89,6 +101,8 @@ class Config:
     apps_script_url: str | None
     apps_script_secret: str | None
     log_level: str
+    health_host: str = "0.0.0.0"
+    health_port: int | None = None
 
     @property
     def csv_export_url(self) -> str:
@@ -134,6 +148,8 @@ def load_config(env_path: Path | None = None) -> Config:
     apps_script_url = os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip() or None
     apps_script_secret = os.getenv("GOOGLE_APPS_SCRIPT_SECRET", "").strip() or None
     log_level = (os.getenv("LOG_LEVEL", "INFO").strip() or "INFO").upper()
+    health_host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
+    health_port = _parse_optional_port(os.getenv("PORT"))
 
     return Config(
         bot_token=bot_token,
@@ -151,4 +167,6 @@ def load_config(env_path: Path | None = None) -> Config:
         apps_script_url=apps_script_url,
         apps_script_secret=apps_script_secret,
         log_level=log_level,
+        health_host=health_host,
+        health_port=health_port,
     )

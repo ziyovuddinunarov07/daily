@@ -37,7 +37,7 @@ class ConfigTests(unittest.TestCase):
                 "ALLOWED_CHAT_IDS=111, 222\n",
                 encoding="utf-8",
             )
-            old_keys = {k: os.environ.pop(k, None) for k in ("TELEGRAM_BOT_TOKEN", "GOOGLE_SHEET_URL", "TIMEZONE", "CHECKIN_TIME", "ALLOWED_CHAT_IDS")}
+            old_keys = {k: os.environ.pop(k, None) for k in ("TELEGRAM_BOT_TOKEN", "GOOGLE_SHEET_URL", "TIMEZONE", "CHECKIN_TIME", "ALLOWED_CHAT_IDS", "PORT", "HOST")}
             try:
                 cfg = load_config(env_file)
                 self.assertEqual(cfg.bot_token, "999:abc")
@@ -45,6 +45,16 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(cfg.checkin_hour, 23)
                 self.assertEqual(cfg.checkin_minute, 30)
                 self.assertEqual(cfg.allowed_chat_ids, frozenset({111, 222}))
+                self.assertIsNone(cfg.health_port)
+                self.assertEqual(cfg.health_host, "0.0.0.0")
+
+                os.environ["PORT"] = "10000"
+                cfg_with_port = load_config(env_file)
+                self.assertEqual(cfg_with_port.health_port, 10000)
+
+                os.environ["PORT"] = "70000"
+                with self.assertRaises(ValueError):
+                    load_config(env_file)
             finally:
                 for k, v in old_keys.items():
                     if v is not None:
