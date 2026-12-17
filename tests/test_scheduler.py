@@ -214,8 +214,9 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             body = msg["text"]
             self.assertNotIn("Good Morning", body)
             self.assertNotIn("Hourly Focus", body)
+            self.assertNotIn("━", body)
             lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-            headers.append(lines[1])
+            headers.append(lines[0])
         self.assertEqual(len(set(headers)), 17)
 
         # 23:30 sends ONLY the 23:30 daily check-in (never an hourly notification)

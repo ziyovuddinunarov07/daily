@@ -120,8 +120,8 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         self.assertNotIn("17 December 2026", text)
         self.assertNotIn("17.12", text)
 
-        # New visual structure & progress indicators
-        self.assertIn("━━━━━━━━━━━━━━━━━━━━", text)
+        # New visual structure & progress indicators (without horizontal divider bars)
+        self.assertNotIn("━", text)
         self.assertIn("📊 <b>DAILY PROGRESS</b>", text)
         self.assertEqual(hourly_progress_squares(2, 7), "🟩🟩🟩⬜️⬜️⬜️⬜️⬜️⬜️⬜️")
         self.assertIn("🟩🟩🟩⬜️⬜️⬜️⬜️⬜️⬜️⬜️", text)
@@ -132,9 +132,10 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         self.assertIn("3. ⬜️ <b>Watch 2 lessons from P9 Premium</b>", text)
         self.assertIn("💪 <b>Complete your tasks. No excuses.</b>", text)
 
-        # Empty-day hourly notification also must NOT contain date/time
+        # Empty-day hourly notification also must NOT contain date/time or divider lines
         empty_summary = DaySummary(d, total=0, completed=0, pending=0, tasks=[])
         empty_text = format_hourly_briefing(empty_summary, now)
+        self.assertNotIn("━", empty_text)
         self.assertNotIn("17.12", empty_text)
         self.assertNotIn("08:00", empty_text)
         self.assertIn("No chores have been added for today yet", empty_text)
@@ -146,6 +147,7 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         ]
         done_summary = DaySummary(d, total=7, completed=7, pending=0, tasks=all_done_tasks)
         done_text = format_hourly_briefing(done_summary, now)
+        self.assertNotIn("━", done_text)
         self.assertIn("🏆 <b>ALL TASKS COMPLETED!</b>", done_text)
         self.assertIn("🔥 <b>Excellent work! You kept your promises to yourself.</b>", done_text)
         self.assertIn("<b>100% COMPLETED (7/7)</b>", done_text)
@@ -185,6 +187,8 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         extracted = extract_hourly_push_sentence(plain_rendered)
         self.assertIsNotNone(extracted)
         self.assertIn(extracted, text)
+        plain_done = done_text.replace("<b>", "").replace("</b>", "")
+        self.assertIsNone(extract_hourly_push_sentence(plain_done))
 
 
 if __name__ == "__main__":

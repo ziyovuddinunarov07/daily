@@ -378,6 +378,7 @@ class WorldNewsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("📝 <b>Summary:</b>", rendered)
             self.assertNotIn("http://", rendered)
             self.assertNotIn("https://", rendered)
+            self.assertNotIn("━", rendered)
             self.assertLess(len(rendered), 4096)
         finally:
             await client.aclose()
@@ -573,6 +574,8 @@ class WorldNewsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NEWS_API_KEY", rendered_missing)
         dash_text = format_news_dashboard(tz_name="Asia/Tashkent", language="en")
         self.assertIn("Asia/Tashkent", dash_text)
+        self.assertNotIn("━", dash_text)
+        self.assertNotIn("━", rendered_missing)
 
     async def test_keyless_rss_fallback_and_conflict_verification_framing(self) -> None:
         rss_payload = """<?xml version="1.0" encoding="UTF-8"?>

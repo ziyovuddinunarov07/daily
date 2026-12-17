@@ -55,8 +55,6 @@ _TASK_TITLE_ICONS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("clean", "room", "laundry", "shop", "buy"), "🏡"),
 )
 
-HOURLY_DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
-
 _HOURLY_PUSH_SENTENCES: tuple[str, ...] = (
     "⚡ Stop wasting time. Start working.",
     "🔥 Your goals will not achieve themselves. Move!",
@@ -191,11 +189,17 @@ def extract_hourly_push_sentence(rendered_text: str | None) -> str | None:
     if not rendered_text:
         return None
     lines = [ln.strip() for ln in rendered_text.splitlines() if ln.strip()]
-    if len(lines) >= 2 and lines[0].startswith("━━━━"):
+    if not lines:
+        return None
+    if lines[0].startswith("━━━━"):
+        if len(lines) < 2:
+            return None
         candidate = lines[1]
-        if not candidate.startswith("🏆 ALL TASKS COMPLETED"):
-            return candidate
-    return None
+    else:
+        candidate = lines[0]
+    if candidate.startswith(("🏆 ALL TASKS COMPLETED", "📊 DAILY PROGRESS", "📭 No chores")):
+        return None
+    return candidate
 
 
 def category_icon(category: str) -> str:
@@ -334,9 +338,7 @@ def format_hourly_briefing(
             storage=storage,
         )
         return (
-            f"{HOURLY_DIVIDER}\n\n"
             f"<b>{html.escape(chosen)}</b>\n\n"
-            f"{HOURLY_DIVIDER}\n\n"
             f"📭 <b>No chores have been added for today yet.</b>\n\n"
             f"Add today's tasks in your Google Docs file and tap <b>🔄 Refresh</b> below."
             f"{cache_note}"
@@ -350,13 +352,9 @@ def format_hourly_briefing(
 
     if summary.pending == 0:
         lines = [
-            HOURLY_DIVIDER,
-            "",
             "🏆 <b>ALL TASKS COMPLETED!</b>",
             "",
             "🔥 <b>Excellent work! You kept your promises to yourself.</b>" + cache_note,
-            "",
-            HOURLY_DIVIDER,
             "",
             "📊 <b>DAILY PROGRESS</b>",
             "",
@@ -367,8 +365,6 @@ def format_hourly_briefing(
             "🎯 <b>YOUR TASKS — 0 REMAINING</b>",
             "",
             *task_lines,
-            "",
-            HOURLY_DIVIDER,
         ]
         return "\n".join(lines)
 
@@ -378,11 +374,7 @@ def format_hourly_briefing(
         storage=storage,
     )
     lines = [
-        HOURLY_DIVIDER,
-        "",
         f"<b>{html.escape(chosen)}</b>" + cache_note,
-        "",
-        HOURLY_DIVIDER,
         "",
         "📊 <b>DAILY PROGRESS</b>",
         "",
@@ -393,8 +385,6 @@ def format_hourly_briefing(
         f"🎯 <b>YOUR TASKS — {summary.pending} REMAINING</b>",
         "",
         *task_lines,
-        "",
-        HOURLY_DIVIDER,
         "",
         "💪 <b>Complete your tasks. No excuses.</b>",
     ]
@@ -594,8 +584,7 @@ def format_news_dashboard(*, tz_name: str, language: str) -> str:
     lang_labels = {"en": "English", "ru": "Русский", "uz": "O'zbek"}
     lang_display = lang_labels.get(language.lower(), language.upper())
     return (
-        "📰 <b>WORLD NEWS DASHBOARD</b>\n"
-        "━━━━━━━━━━━━━━\n\n"
+        "📰 <b>WORLD NEWS DASHBOARD</b>\n\n"
         "Read verified international reporting from reputable global newsrooms "
         "directly inside Telegram — no browser redirects or clutter.\n\n"
         f"🌐 <b>Edition:</b> International ({html.escape(lang_display)})\n"
@@ -615,9 +604,8 @@ def format_news_feed(
     """Format a paginated News category screen. Returns (html_text, clamped_page, total_pages, page_articles)."""
     spec = NEWS_CATEGORIES.get(feed.category_key)
     header_title = spec.header_title if spec else "🌍 WORLD NEWS"
-    divider = "━━━━━━━━━━━━━━"
 
-    header_block = f"📰 <b>WORLD NEWS</b>\n{divider}\n\n<b>{html.escape(header_title)}</b>"
+    header_block = f"📰 <b>WORLD NEWS</b>\n\n<b>{html.escape(header_title)}</b>"
 
     if not feed.articles:
         if feed.error_kind == "missing_key":
@@ -664,7 +652,6 @@ def format_news_feed(
     meta_parts.append(html.escape(tz_name))
     lines: list[str] = [
         "📰 <b>WORLD NEWS</b>",
-        divider,
         "",
         f"<b>{html.escape(header_title)}</b>  •  <i>{' • '.join(meta_parts)}</i>",
     ]
@@ -673,8 +660,6 @@ def format_news_feed(
         lines.append("<i>ℹ️ Daily API limit reached — showing recently cached stories.</i>")
     elif feed.stale_cache:
         lines.append("<i>ℹ️ Live feed temporarily unreachable — showing cached stories.</i>")
-
-    lines.append(divider)
 
     # Budget summary length dynamically so 5 articles always stay well below Telegram's 4096-char limit
     summary_budget = 460 if safe_per_page <= 5 else max(240, 2200 // safe_per_page)
@@ -699,8 +684,6 @@ def format_news_feed(
                 f"📅 <b>Published:</b> {pub_str}",
                 f"📰 <b>Source:</b> {source_text}",
                 f"📝 <b>Summary:</b>\n{summary_text}",
-                "",
-                divider,
             ]
         )
 
