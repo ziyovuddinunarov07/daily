@@ -21,6 +21,7 @@ if __package__ in {None, ""}:
 from bot.config import BASE_DIR, Config, load_config
 from bot.handlers import AccessAndUserMiddleware, setup_routers
 from bot.health import HealthServer
+from bot.news import NewsService
 from bot.scheduler import ChoreScheduler
 from bot.sheets import GoogleSheetClient
 from bot.storage import Storage
@@ -68,6 +69,7 @@ async def register_bot_commands(bot: Bot) -> None:
         BotCommand(command="start", description="Open welcome dashboard & sync sheet"),
         BotCommand(command="today", description="View & tick today's chores"),
         BotCommand(command="checkin", description="Open today's 23:30 check-in checklist"),
+        BotCommand(command="news", description="Read international world news briefings"),
         BotCommand(command="stats", description="View 7-day analytics & streak"),
         BotCommand(command="day", description="View chores for a specific date (e.g. /day 4.12)"),
         BotCommand(command="sync", description="Force sync from Google Sheets now"),
@@ -99,6 +101,13 @@ async def run_bot(config: Config | None = None) -> None:
         csv_export_url=cfg.csv_export_url,
         apps_script_url=cfg.apps_script_url,
         apps_script_secret=cfg.apps_script_secret,
+    )
+    news_service = NewsService(
+        api_key=cfg.news_api_key,
+        storage=storage,
+        provider=cfg.news_provider,
+        language=cfg.news_language,
+        cache_minutes=cfg.news_cache_minutes,
     )
     session = build_bot_session(cfg)
     bot = Bot(
@@ -138,12 +147,14 @@ async def run_bot(config: Config | None = None) -> None:
             config=cfg,
             storage=storage,
             sheets=sheets,
+            news=news_service,
             allowed_updates=dp.resolve_used_update_types(),
         )
     finally:
         await scheduler.stop()
         if health_server is not None:
             await health_server.stop()
+        await news_service.close()
         await sheets.close()
         await bot.session.close()
         storage.close()

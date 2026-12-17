@@ -19,10 +19,10 @@ from bot.storage import Storage
 router = Router(name="settings")
 
 _WINDOW_PRESETS: list[tuple[int, int]] = [
-    (0, 23),   # 24/7 every hour
-    (7, 23),   # 07:00 - 23:59
+    (7, 23),   # 07:00 - 23:59 (default: 07:00 AM until end of day)
     (8, 22),   # 08:00 - 22:59
     (9, 21),   # 09:00 - 21:59
+    (0, 23),   # 24/7 every hour
 ]
 
 _CHECKIN_PRESETS: list[tuple[int, int]] = [

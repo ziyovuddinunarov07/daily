@@ -93,6 +93,25 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_hour_in_window(1, 20, 2))
         self.assertFalse(is_hour_in_window(10, 20, 2))
 
+    async def test_default_active_window_starts_at_0700_until_end_of_day(self) -> None:
+        user = self.storage.get_user(555)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertEqual(user.active_start_hour, 7)
+        self.assertEqual(user.active_end_hour, 23)
+
+        # 06:00 AM -> must stay silent
+        await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, 6, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 0)
+
+        # 07:00 AM -> begins hourly push notifications
+        await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, 7, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 1)
+
+        # 23:00 -> still active until end of day
+        await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, 23, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 2)
+
     async def test_hourly_fires_once_per_hour_and_respects_grace(self) -> None:
         t1 = datetime(2026, 12, 16, 12, 0, tzinfo=self.tz)
         await self.scheduler.evaluate_and_dispatch(t1)

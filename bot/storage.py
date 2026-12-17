@@ -39,7 +39,7 @@ class Storage:
                     username TEXT NOT NULL DEFAULT '',
                     first_name TEXT NOT NULL DEFAULT '',
                     hourly_enabled INTEGER NOT NULL DEFAULT 1,
-                    active_start_hour INTEGER NOT NULL DEFAULT 0,
+                    active_start_hour INTEGER NOT NULL DEFAULT 7,
                     active_end_hour INTEGER NOT NULL DEFAULT 23,
                     checkin_hour INTEGER NOT NULL DEFAULT 23,
                     checkin_minute INTEGER NOT NULL DEFAULT 30,
@@ -76,8 +76,26 @@ class Storage:
                     sent_at TEXT NOT NULL,
                     UNIQUE(chat_id, notif_type, slot_key)
                 );
+
+                CREATE TABLE IF NOT EXISTS news_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL
+                );
                 """
             )
+            version_row = self._conn.execute("PRAGMA user_version").fetchone()
+            current_version = int(version_row[0]) if version_row else 0
+            if current_version < 1:
+                # Migrate legacy 00:00-23:59 default active window to 07:00-23:59
+                self._conn.execute(
+                    """
+                    UPDATE users
+                    SET active_start_hour = 7
+                    WHERE active_start_hour = 0 AND active_end_hour = 23
+                    """
+                )
+                self._conn.execute("PRAGMA user_version = 1")
 
     def _row_to_user(self, row: sqlite3.Row) -> UserSettings:
         snoozed_raw = row["snoozed_until"]
@@ -466,3 +484,31 @@ class Storage:
                 break
 
         return streak, total_completed, total_tasks
+
+    def get_news_cache(self, cache_key: str) -> tuple[str, datetime] | None:
+        """Retrieve cached news JSON payload and fetch timestamp."""
+        row = self._conn.execute(
+            "SELECT payload_json, fetched_at FROM news_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            fetched_at = datetime.fromisoformat(row["fetched_at"])
+        except ValueError:
+            return None
+        return row["payload_json"], fetched_at
+
+    def set_news_cache(self, cache_key: str, payload_json: str, fetched_at: datetime) -> None:
+        """Persist news JSON payload in SQLite cache."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO news_cache (cache_key, payload_json, fetched_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (cache_key, payload_json, fetched_at.isoformat(timespec="seconds")),
+            )

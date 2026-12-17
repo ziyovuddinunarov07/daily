@@ -16,6 +16,7 @@ from bot.models import DaySummary, UserSettings
 
 BTN_TODAY = "📋 Today's Chores"
 BTN_CHECKIN = "✅ Daily Check-In"
+BTN_NEWS = "📰 News"
 BTN_STATS = "📊 Stats & Streak"
 BTN_SETTINGS = "⚙️ Settings"
 
@@ -42,6 +43,14 @@ class SettingsCb(CallbackData, prefix="s"):
     act: str  # "hr" | "win" | "chk" | "emp" | "done" | "snz2" | "unsnz" | "sync"
 
 
+class NewsCb(CallbackData, prefix="nw"):
+    """Interactive World News navigation, pagination, and refresh callbacks."""
+
+    act: str  # "menu" | "cat" | "page" | "ref" | "home" | "noop"
+    cat: str = ""
+    p: int = 1
+
+
 def _compact_date(d: date) -> str:
     return d.strftime("%Y%m%d")
 
@@ -61,6 +70,7 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_CHECKIN)],
+            [KeyboardButton(text=BTN_NEWS)],
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_SETTINGS)],
         ],
         resize_keyboard=True,
@@ -87,6 +97,12 @@ def welcome_inline_keyboard(today: date, sheet_url: str) -> InlineKeyboardMarkup
                     text="📋 Open Today's Checklist",
                     callback_data=ChoreCb(act="open", d=d_str, v="t").pack(),
                 ),
+                InlineKeyboardButton(
+                    text="📰 World News",
+                    callback_data=NewsCb(act="menu").pack(),
+                ),
+            ],
+            [
                 InlineKeyboardButton(text="📄 Open Google Sheet", url=sheet_url),
             ],
         ]
@@ -297,3 +313,125 @@ def settings_keyboard(
             ],
         ]
     )
+
+
+def news_dashboard_keyboard() -> InlineKeyboardMarkup:
+    """Main News dashboard menu (strictly in-Telegram callbacks, zero external browser URLs)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔥 Breaking News",
+                    callback_data=NewsCb(act="cat", cat="breaking", p=1).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="📰 Latest News",
+                    callback_data=NewsCb(act="cat", cat="latest", p=1).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌍 Top World News",
+                    callback_data=NewsCb(act="cat", cat="world", p=1).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="💰 Economy & Finance",
+                    callback_data=NewsCb(act="cat", cat="economy", p=1).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💼 Business & Markets",
+                    callback_data=NewsCb(act="cat", cat="business", p=1).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="⚔️ Wars & Conflicts",
+                    callback_data=NewsCb(act="cat", cat="conflicts", p=1).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏛 Politics & Government",
+                    callback_data=NewsCb(act="cat", cat="politics", p=1).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="⚽ Sports",
+                    callback_data=NewsCb(act="cat", cat="sports", p=1).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🤖 Technology & Artificial Intelligence",
+                    callback_data=NewsCb(act="cat", cat="tech", p=1).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔬 Science & Innovation",
+                    callback_data=NewsCb(act="cat", cat="science", p=1).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔙 Back to Main Menu",
+                    callback_data=NewsCb(act="home").pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def news_feed_keyboard(
+    category_key: str,
+    *,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    """Interactive pagination, refresh, and navigation controls for a News category."""
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 1:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="⬅️ Previous",
+                    callback_data=NewsCb(act="page", cat=category_key, p=page - 1).pack(),
+                )
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"📄 {page}/{total_pages}",
+                callback_data=NewsCb(act="noop", cat=category_key, p=page).pack(),
+            )
+        )
+        if page < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="Next ➡️",
+                    callback_data=NewsCb(act="page", cat=category_key, p=page + 1).pack(),
+                )
+            )
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔄 Refresh News",
+                callback_data=NewsCb(act="ref", cat=category_key, p=1).pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="📰 Categories",
+                callback_data=NewsCb(act="menu").pack(),
+            ),
+            InlineKeyboardButton(
+                text="🏠 Main Menu",
+                callback_data=NewsCb(act="home").pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)

@@ -93,6 +93,24 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(total_done, 2)
         self.assertEqual(total_tasks, 3)
 
+    def test_default_active_window_and_news_cache_persistence(self) -> None:
+        from datetime import datetime, timezone
+
+        user = self.storage.get_user(1001)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertEqual(user.active_start_hour, 7)
+        self.assertEqual(user.active_end_hour, 23)
+
+        ts = datetime(2026, 12, 17, 8, 0, 0, tzinfo=timezone.utc)
+        self.storage.set_news_cache("worldnews:en:world", '[{"title":"A"}]', ts)
+        cached = self.storage.get_news_cache("worldnews:en:world")
+        self.assertIsNotNone(cached)
+        assert cached is not None
+        payload, fetched_at = cached
+        self.assertEqual(payload, '[{"title":"A"}]')
+        self.assertEqual(fetched_at, ts)
+
 
 if __name__ == "__main__":
     unittest.main()

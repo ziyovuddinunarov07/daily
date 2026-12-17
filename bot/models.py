@@ -41,7 +41,7 @@ class UserSettings:
     username: str = ""
     first_name: str = ""
     hourly_enabled: bool = True
-    active_start_hour: int = 0
+    active_start_hour: int = 7
     active_end_hour: int = 23
     checkin_hour: int = 23
     checkin_minute: int = 30
@@ -76,3 +76,31 @@ class SyncResult:
     from_cache: bool = False
     error: str | None = None
     fetched_rows: int = 0
+
+
+@dataclass(slots=True)
+class NewsArticle:
+    """Normalized international news article ready for Telegram display."""
+
+    article_id: str
+    title: str
+    summary: str
+    source: str
+    category_key: str
+    category_label: str
+    published_at: datetime
+    corroborated_sources: tuple[str, ...] = ()
+    is_reputable: bool = True
+
+
+@dataclass(slots=True)
+class NewsFeedResult:
+    """Result of fetching a news category feed (with caching and error metadata)."""
+
+    category_key: str
+    articles: list[NewsArticle] = field(default_factory=list)
+    from_cache: bool = False
+    stale_cache: bool = False
+    error_kind: str | None = None  # "missing_key" | "invalid_key" | "rate_limit" | "api_error"
+    error_message: str | None = None
+    fetched_at: datetime | None = None

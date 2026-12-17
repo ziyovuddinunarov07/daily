@@ -82,6 +82,25 @@ def _parse_optional_port(raw: str | None) -> int | None:
     return port
 
 
+def _parse_bounded_int(
+    raw: str | None,
+    *,
+    name: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid {name} '{raw}'. Expected an integer.") from exc
+    if not (minimum <= value <= maximum):
+        raise ValueError(f"{name} out of range: '{raw}'. Expected {minimum}..{maximum}.")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     """Immutable runtime configuration."""
@@ -103,6 +122,11 @@ class Config:
     log_level: str
     health_host: str = "0.0.0.0"
     health_port: int | None = None
+    news_api_key: str | None = None
+    news_provider: str = "worldnews"
+    news_language: str = "en"
+    news_articles_per_page: int = 5
+    news_cache_minutes: int = 15
 
     @property
     def csv_export_url(self) -> str:
@@ -151,6 +175,32 @@ def load_config(env_path: Path | None = None) -> Config:
     health_host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
     health_port = _parse_optional_port(os.getenv("PORT"))
 
+    news_api_key = (
+        os.getenv("NEWS_API_KEY", "").strip()
+        or os.getenv("WORLD_NEWS_API_KEY", "").strip()
+        or None
+    )
+    news_provider = (os.getenv("NEWS_PROVIDER", "worldnews").strip() or "worldnews").lower()
+    if news_provider not in {"worldnews", "gnews", "newsdata"}:
+        raise ValueError(
+            f"Invalid NEWS_PROVIDER '{news_provider}'. Expected 'worldnews', 'gnews', or 'newsdata'."
+        )
+    news_language = (os.getenv("NEWS_LANGUAGE", "en").strip() or "en").lower()
+    news_articles_per_page = _parse_bounded_int(
+        os.getenv("NEWS_ARTICLES_PER_PAGE"),
+        name="NEWS_ARTICLES_PER_PAGE",
+        default=5,
+        minimum=1,
+        maximum=10,
+    )
+    news_cache_minutes = _parse_bounded_int(
+        os.getenv("NEWS_CACHE_MINUTES"),
+        name="NEWS_CACHE_MINUTES",
+        default=15,
+        minimum=1,
+        maximum=180,
+    )
+
     return Config(
         bot_token=bot_token,
         sheet_url=sheet_url or f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit",
@@ -169,4 +219,9 @@ def load_config(env_path: Path | None = None) -> Config:
         log_level=log_level,
         health_host=health_host,
         health_port=health_port,
+        news_api_key=news_api_key,
+        news_provider=news_provider,
+        news_language=news_language,
+        news_articles_per_page=news_articles_per_page,
+        news_cache_minutes=news_cache_minutes,
     )

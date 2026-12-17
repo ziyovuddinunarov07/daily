@@ -4,11 +4,12 @@ A Telegram assistant (`@dailyroutezzbot`) connected to your **Google Sheets** da
 
 ## Key Features
 - **Live Google Sheet Sync**: Reads your `Daily Chores` tab directly (`Day`, `Task / Activity`, `Category`, `Done`) with automatic retries and SQLite cache fallback.
-- **Hourly Task Briefings**: Sends your remaining tasks at the top of every hour (`:00`) with progress bars, category icons, quick-tick actions, and snooze controls.
+- **Hourly Discipline Push (`07:00 – 23:59`)**: Sends your remaining tasks every hour starting at `07:00` until the end of the day with randomized high-impact pushing sentences, activity-matched icons, progress bars, quick-tick actions, and snooze controls.
 - **23:30 Daily Check-In**: Sends an interactive checklist at `23:30` (`Asia/Tashkent` by default) so you can tap buttons (`⬜` ↔ `✅`) to tick off everything you accomplished that day, plus sleep/wake recovery if your PC slept past `23:30`.
+- **📰 International World News Dashboard**: Read verified international news (`Breaking News`, `Latest News`, `Top World News`, `Economy & Finance`, `Business & Markets`, `Wars & Conflicts`, `Politics & Government`, `Sports`, `Technology & AI`, `Science & Innovation`) with 3–5 sentence summaries, `Asia/Tashkent` publication timestamps, pagination, and SQLite caching directly inside Telegram — zero external browser redirects.
 - **Smart State Preservation**: Ticks made in Telegram persist across sheet syncs while still picking up manual checkbox changes you make in Google Sheets.
 - **Analytics & Streaks**: `/stats` displays your current productive streak, 7-day completion breakdown, and category performance.
-- **Full Self-Serve Settings**: Toggle hourly reminders, active hours window (`24/7`, `07–23`, `08–22`, `09–21`), check-in time, empty-day alert behavior, and 2-hour snooze directly from Telegram (`/settings`).
+- **Full Self-Serve Settings**: Toggle hourly reminders, active hours window (`07–23`, `08–22`, `09–21`, `24/7`), check-in time, empty-day alert behavior, and 2-hour snooze directly from Telegram (`/settings`).
 
 ## Quick Start
 
@@ -28,11 +29,23 @@ A Telegram assistant (`@dailyroutezzbot`) connected to your **Google Sheets** da
 | `/start` | Welcome dashboard, live sheet status, and preview buttons |
 | `/today` | View & tick today's chores interactively |
 | `/checkin` | Open the interactive daily check-in checklist |
+| `/news` | Open the in-Telegram World News dashboard |
 | `/day 4.12` | Inspect or tick chores for any specific date |
 | `/stats` | 7-day history, category breakdown, and streak |
 | `/sync` | Force refresh from Google Sheets |
 | `/settings` | Tune schedule window, check-in time, empty-day alerts, and snooze |
 | `/help` | Quick reference guide |
+
+## World News Setup (World News API)
+1. Create a free account at [worldnewsapi.com](https://worldnewsapi.com/) and copy your API key from the console dashboard.
+2. Add your key to `.env` (and Render Environment Variables if deployed on Render):
+   ```ini
+   NEWS_API_KEY=your_world_news_api_key_here
+   NEWS_LANGUAGE=en
+   NEWS_ARTICLES_PER_PAGE=5
+   NEWS_CACHE_MINUTES=15
+   ```
+3. Restart the bot and press **📰 News** (or `/news`) in Telegram.
 
 ## Optional: Auto-Start on Windows Login
 Run from PowerShell inside this folder:
