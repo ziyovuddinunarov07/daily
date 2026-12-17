@@ -171,7 +171,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, 10, 0, tzinfo=self.tz))
         await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, 11, 0, tzinfo=self.tz))
         self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("No chores found", self.bot.sent[0]["text"])
+        self.assertIn("No chores have been added for today yet", self.bot.sent[0]["text"])
 
         # Switch to 'hourly' -> sends every hour even when empty
         self.storage.update_user_settings(555, empty_day_mode="hourly")
@@ -188,7 +188,60 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.storage.update_user_settings(555, notify_when_all_done=True)
         await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, 14, 0, tzinfo=self.tz))
         self.assertEqual(len(self.bot.sent), 3)
-        self.assertIn("All chores for today are done", self.bot.sent[2]["text"])
+        self.assertIn("ALL TASKS COMPLETED", self.bot.sent[2]["text"])
+
+    async def test_full_0700_to_2300_schedule_unique_sentences_completion_stop_and_next_day_reset(self) -> None:
+        day1 = date(2026, 12, 16)
+        day2 = date(2026, 12, 17)
+        self.sheets.tasks_by_date[day2] = [
+            SheetTask(day2, 10, "Day 2 fresh mission", "Work", False),
+        ]
+        # Mark Dec 15 evening check-in as already sent so 00:00 wake-recovery doesn't send Dec 15 check-in
+        self.storage.mark_notified(555, "checkin", "2026-12-15")
+
+        # Quiet overnight hours 00:00..06:00 -> zero hourly notifications
+        for hr in range(0, 7):
+            await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, hr, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 0)
+
+        # 07:00..23:00 -> exactly 17 hourly notifications, each with a distinct accountability sentence
+        for hr in range(7, 24):
+            await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, hr, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 17)
+
+        headers = []
+        for msg in self.bot.sent:
+            body = msg["text"]
+            self.assertNotIn("Good Morning", body)
+            self.assertNotIn("Hourly Focus", body)
+            lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+            headers.append(lines[1])
+        self.assertEqual(len(set(headers)), 17)
+
+        # 23:30 sends ONLY the 23:30 daily check-in (never an hourly notification)
+        await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 16, 23, 30, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 18)
+        self.assertIn("Daily Check-In", self.bot.sent[-1]["text"])
+
+        # Between 23:30 and 07:00 next morning -> zero notifications of any kind
+        for hr in range(0, 7):
+            await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 17, hr, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 18)
+
+        # Next day 07:00 -> loads Day 2 tasks cleanly, resets yesterday, does not show Day 1 tasks
+        await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 17, 7, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 19)
+        day2_msg = self.bot.sent[-1]["text"]
+        self.assertIn("Day 2 fresh mission", day2_msg)
+        self.assertNotIn("Watch P9 lessons", day2_msg)
+
+        # Complete all Day 2 tasks before 08:00 -> stops remaining hourly reminders for Day 2
+        day2_tasks = self.storage.get_day_tasks(555, day2)
+        self.storage.set_all_tasks_done(555, day2, done=True)
+        self.assertEqual(len(day2_tasks), 1)
+        for hr in range(8, 24):
+            await self.scheduler.evaluate_and_dispatch(datetime(2026, 12, 17, hr, 0, tzinfo=self.tz))
+        self.assertEqual(len(self.bot.sent), 19)
 
 
 if __name__ == "__main__":

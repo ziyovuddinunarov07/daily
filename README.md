@@ -3,8 +3,8 @@
 A Telegram assistant (`@dailyroutezzbot`) connected to your **Google Sheets** daily planner.
 
 ## Key Features
-- **Live Google Sheet Sync**: Reads your `Daily Chores` tab directly (`Day`, `Task / Activity`, `Category`, `Done`) with automatic retries and SQLite cache fallback.
-- **Hourly Discipline Push (`07:00 – 23:59`)**: Sends your remaining tasks every hour starting at `07:00` until the end of the day with randomized high-impact pushing sentences, activity-matched icons, progress bars, quick-tick actions, and snooze controls.
+- **Live Google Docs / Sheets Sync**: Reads your daily chores directly (`Day`, `Task / Activity`, `Category`, `Done`, or Google Docs daily headings) with automatic retries and SQLite cache fallback.
+- **Hourly Accountability Push (`07:00 – 23:00`)**: Sends your daily tasks and progress every hour from `07:00` through `23:00` (`Asia/Tashkent`) with 64 non-repeating tough-love accountability sentences, a 10-block visual progress bar, interactive task checking, 2-hour snooze, and automatic quiet mode as soon as 100% of today's tasks are completed.
 - **23:30 Daily Check-In**: Sends an interactive checklist at `23:30` (`Asia/Tashkent` by default) so you can tap buttons (`⬜` ↔ `✅`) to tick off everything you accomplished that day, plus sleep/wake recovery if your PC slept past `23:30`.
 - **📰 International World News Dashboard**: Read verified international news (`Breaking News`, `Latest News`, `Top World News`, `Economy & Finance`, `Business & Markets`, `Wars & Conflicts`, `Politics & Government`, `Sports`, `Technology & AI`, `Science & Innovation`) with 3–5 sentence summaries, `Asia/Tashkent` publication timestamps, pagination, and SQLite caching directly inside Telegram — zero external browser redirects.
 - **Smart State Preservation**: Ticks made in Telegram persist across sheet syncs while still picking up manual checkbox changes you make in Google Sheets.
@@ -36,15 +36,17 @@ A Telegram assistant (`@dailyroutezzbot`) connected to your **Google Sheets** da
 | `/settings` | Tune schedule window, check-in time, empty-day alerts, and snooze |
 | `/help` | Quick reference guide |
 
-## World News Setup (World News API)
-1. Create a free account at [worldnewsapi.com](https://worldnewsapi.com/) and copy your API key from the console dashboard.
+## World News Setup (World News API + Built-in RSS Fallback)
+1. **Primary Provider (Recommended when you have an API key)**: Create a free account at [worldnewsapi.com](https://worldnewsapi.com/) and copy your API key from the console dashboard.
 2. Add your key to `.env` (and Render Environment Variables if deployed on Render):
    ```ini
-   NEWS_API_KEY=your_world_news_api_key_here
+   NEWS_API_KEY=YOUR_NEW_API_KEY_HERE
+   NEWS_PROVIDER=worldnews
    NEWS_LANGUAGE=en
    NEWS_ARTICLES_PER_PAGE=5
    NEWS_CACHE_MINUTES=15
    ```
+   *(If `NEWS_API_KEY` is omitted or the daily free API quota is reached, the bot automatically falls back to live international RSS feeds from BBC World, The Guardian, Al Jazeera, NYTimes, CNBC, Ars Technica, ScienceDaily, and ESPN.)*
 3. Restart the bot and press **📰 News** (or `/news`) in Telegram.
 
 ## Optional: Auto-Start on Windows Login

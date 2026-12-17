@@ -10,7 +10,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 
 from bot.config import Config
-from bot.formatter import format_checklist, format_hourly_briefing
+from bot.formatter import format_checklist, format_hourly_briefing, pick_hourly_push_sentence
 from bot.keyboards import checklist_keyboard, hourly_briefing_keyboard
 from bot.models import DaySummary, UserSettings
 from bot.services import sync_user_day
@@ -108,17 +108,47 @@ class ChoreScheduler:
         if user.snoozed_until and now < user.snoozed_until:
             return
 
-        if not is_hour_in_window(now.hour, user.active_start_hour, user.active_end_hour):
+        interval = max(15, self.config.reminder_interval_minutes)
+        now_minutes = now.hour * 60 + now.minute
+
+        if user.active_start_hour <= user.active_end_hour:
+            start_min = user.active_start_hour * 60 + (
+                self.config.reminder_start_minute
+                if user.active_start_hour == self.config.reminder_start_hour
+                else 0
+            )
+            end_min = user.active_end_hour * 60 + (
+                self.config.reminder_end_minute
+                if user.active_end_hour == self.config.reminder_end_hour
+                else 0
+            )
+            if now_minutes < start_min:
+                return
+            slot_index = (now_minutes - start_min) // interval
+            slot_total_min = start_min + slot_index * interval
+            if slot_total_min > end_min:
+                return
+            elapsed_minutes = now_minutes - slot_total_min
+            if elapsed_minutes > self.hourly_grace_minutes:
+                return
+            slot_hour, slot_minute = divmod(slot_total_min, 60)
+        else:
+            # Midnight-wrapping custom window fallback (e.g. 20:00 -> 02:00)
+            if not is_hour_in_window(now.hour, user.active_start_hour, user.active_end_hour):
+                return
+            if now.minute > self.hourly_grace_minutes:
+                return
+            slot_hour, slot_minute = now.hour, 0
+
+        # Avoid colliding directly with check-in if check-in is set on the exact same slot
+        if slot_hour == user.checkin_hour and slot_minute == user.checkin_minute:
             return
 
-        if now.minute > self.hourly_grace_minutes:
-            return
+        if interval == 60 and slot_minute == 0:
+            slot_key = f"{now.strftime('%Y-%m-%d')} {slot_hour:02d}"
+        else:
+            slot_key = f"{now.strftime('%Y-%m-%d')} {slot_hour:02d}:{slot_minute:02d}"
 
-        # Avoid colliding directly with check-in if check-in is set on the exact top of hour
-        if now.hour == user.checkin_hour and user.checkin_minute == 0:
-            return
-
-        slot_key = now.strftime("%Y-%m-%d %H")
         if self.storage.was_notified(user.chat_id, "hourly", slot_key):
             return
 
@@ -146,7 +176,17 @@ class ChoreScheduler:
             self.storage.mark_notified(user.chat_id, "hourly", slot_key)
             return
 
-        text = format_hourly_briefing(summary, now, from_cache=sync_res.from_cache)
+        push_sentence = pick_hourly_push_sentence(
+            chat_id=user.chat_id,
+            task_date=today,
+            storage=self.storage,
+        )
+        text = format_hourly_briefing(
+            summary,
+            now,
+            from_cache=sync_res.from_cache,
+            push_sentence=push_sentence,
+        )
         markup = hourly_briefing_keyboard(
             today,
             has_tasks=summary.total > 0,

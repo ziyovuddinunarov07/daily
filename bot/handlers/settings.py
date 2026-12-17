@@ -19,10 +19,10 @@ from bot.storage import Storage
 router = Router(name="settings")
 
 _WINDOW_PRESETS: list[tuple[int, int]] = [
-    (7, 23),   # 07:00 - 23:59 (default: 07:00 AM until end of day)
-    (8, 22),   # 08:00 - 22:59
-    (9, 21),   # 09:00 - 21:59
-    (0, 23),   # 24/7 every hour
+    (7, 23),   # 07:00 - 23:00 (default: 07:00 AM to 11:00 PM)
+    (8, 22),   # 08:00 - 22:00
+    (9, 21),   # 09:00 - 21:00
+    (0, 23),   # 00:00 - 23:00 (every hour)
 ]
 
 _CHECKIN_PRESETS: list[tuple[int, int]] = [
@@ -92,7 +92,7 @@ async def on_settings_callback(
         user = storage.update_user_settings(
             chat_id, active_start_hour=nxt_start, active_end_hour=nxt_end
         )
-        toast = f"Active window: {nxt_start:02d}:00–{nxt_end:02d}:59"
+        toast = f"Active window: {nxt_start:02d}:00–{nxt_end:02d}:00"
     elif act == "chk":
         nxt_h, nxt_m = _next_preset((user.checkin_hour, user.checkin_minute), _CHECKIN_PRESETS)
         user = storage.update_user_settings(chat_id, checkin_hour=nxt_h, checkin_minute=nxt_m)

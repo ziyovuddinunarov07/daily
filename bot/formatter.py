@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections import deque
-import html
-import random
 from datetime import date, datetime
+import html
 import math
+import random
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from bot.models import ChoreTask, DaySummary, NewsArticle, NewsFeedResult, UserSettings
 from bot.news import NEWS_CATEGORIES
+
+if TYPE_CHECKING:
+    from bot.storage import Storage
 
 _CATEGORY_ICONS = {
     "learning": "📚",
@@ -52,48 +55,147 @@ _TASK_TITLE_ICONS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("clean", "room", "laundry", "shop", "buy"), "🏡"),
 )
 
+HOURLY_DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
+
 _HOURLY_PUSH_SENTENCES: tuple[str, ...] = (
-    "🔥 Stop waiting for the right mood — attack one chore right now!",
-    "⚡ Another hour is ticking. Zero excuses — finish a task before the next hour hits!",
-    "⚔️ Discipline beats motivation every single day. Pick one task and crush it NOW.",
-    "🚀 Your future isn't built tomorrow — it's built in this exact hour. Get moving!",
-    "💣 Comfort steals your ambition. Do the hardest task on your list right now.",
-    "🦁 Winners execute while everyone else makes excuses. Move that progress bar!",
-    "⏳ An hour wasted never comes back. Lock in for 50 minutes and check one off!",
-    "🎯 Unchecked tasks don't finish themselves. Stand up, focus, and execute!",
-    "💎 Small daily wins create massive results. Prove how bad you want it this hour!",
-    "🔨 Stop negotiating with procrastination. Start immediately — momentum follows action!",
-    "⚡ Nobody is coming to do your work for you. Own this hour and deliver!",
-    "🔥 Average people quit when they don't feel like it. Stay relentless and finish one!",
-    "🏹 Focus is a superpower. Silence distractions and knock out your next task!",
-    "💪 Pain of discipline weighs ounces; pain of regret weighs tons. Do the work now!",
-    "🚀 Dreams without execution are just wishes. Turn one item below into a checkmark!",
-    "⚡ Don't let this hour slip through your fingers. Attack your list with full intensity!",
-    "⚔️ Every checked box makes you stronger. Refuse to end this hour at the same score!",
-    "🔥 Action cures hesitation. Open your material right now and push through!",
-    "🏆 Champions win the day one hour at a time. Make this hour count!",
-    "💥 Excuses build nothing. Hard focus for the next 45 minutes — go!",
-    "🧭 Keep the promise you made to yourself today. Finish the very next task!",
-    "⚡ Momentum starts the second you begin. Five seconds — count down and start NOW!",
-    "🔥 Do not carry today's work into tonight's regret. Crush a chore right this hour!",
-    "🦁 Outwork yesterday's version of yourself. Check off at least one mission now!",
+    "⚡ Stop wasting time. Start working.",
+    "🔥 Your goals will not achieve themselves. Move!",
+    "🎯 Less thinking. More execution.",
+    "⏳ Another hour is gone. What have you accomplished?",
+    "🚀 Get up. Get focused. Finish the task.",
+    "💪 Discipline matters more than motivation.",
+    "⚠️ Stop making excuses. Complete your responsibilities.",
+    "🔥 Nobody is coming to do your work for you.",
+    "🎯 Your future depends on what you do right now.",
+    "⏰ You said you would do it. Prove it.",
+    "💥 Enough planning. Start executing.",
+    "⚡ Every unfinished task is a promise you broke to yourself.",
+    "🚀 Work now. Enjoy the results later.",
+    "🔥 Don't let another hour disappear without progress.",
+    "🎯 Your competition is working while you are hesitating.",
+    "⚠️ You have responsibilities. Take them seriously.",
+    "💪 Finish what you started.",
+    "⏳ Time is passing whether you work or not.",
+    "🔥 Actions, not excuses. Get moving.",
+    "🚀 Make this hour count.",
+    "⚡ Close the distractions. Open the work. Execute.",
+    "🔥 Procrastination steals your ambition one hour at a time.",
+    "🎯 Results only respect completed tasks. Do one now.",
+    "⏳ Comfort right now becomes regret tonight. Get moving.",
+    "💪 Self-respect is earned by doing what you promised.",
+    "⚠️ Delaying the work does not make it easier. Start now.",
+    "🚀 Momentum begins the second you take action.",
+    "💥 Stop negotiating with laziness. Attack your list.",
+    "⚡ You know exactly what needs to be done. Do it.",
+    "🔥 Average effort produces average results. Raise your standard.",
+    "🎯 Focus for the next fifty minutes and finish a task.",
+    "⏰ Another hour on the clock. Show real progress.",
+    "💪 Mood is irrelevant. Execute the plan.",
+    "🚀 Do the hardest task on your list first.",
+    "⚠️ Unfinished work does not disappear. Handle it now.",
+    "🔥 Lock in right now and move that progress bar.",
+    "⏳ Wasted hours never come back. Use this one well.",
+    "🎯 Talking about goals changes nothing. Execution changes everything.",
+    "⚡ Silence your phone, sit down, and finish the next item.",
+    "💥 Zero hesitation. Pick a task and complete it.",
+    "💪 Discipline is doing the work when you least feel like it.",
+    "🔥 Refuse to end this hour at the exact same score.",
+    "🚀 Build your future with what you finish in this hour.",
+    "⚠️ Excuses sound convincing only to the person making them.",
+    "🎯 Keep your word to yourself. Check off a task.",
+    "⏰ The clock is moving. Match it with real output.",
+    "⚡ Hard focus now saves you from stress tonight.",
+    "🔥 Stop waiting for the perfect moment. Start immediately.",
+    "💪 Winners execute daily, especially on ordinary days.",
+    "🚀 Turn intention into a green checkmark right now.",
+    "⏳ Don't carry morning tasks into midnight regret.",
+    "💥 One focused hour beats a whole day of distractions.",
+    "🎯 Your standards are defined by what you actually finish.",
+    "⚠️ Step up and clear the next responsibility on your list.",
+    "⚡ Energy follows action. Begin the work now.",
+    "🔥 Be stricter with yourself than anyone else could be.",
+    "💪 Consistency is built one completed task at a time.",
+    "🚀 Stop scrolling. Start producing.",
+    "⏰ You wrote this list for a reason. Honor it.",
+    "💥 Outwork yesterday's version of yourself this hour.",
+    "🎯 Precision, focus, execution. Get it done.",
+    "⚡ No shortcuts, no delays. Do the work.",
+    "🔥 Prove your discipline before the next hour arrives.",
+    "💪 Own your schedule or procrastination will own you.",
 )
 
+ACCOUNTABILITY_SENTENCES = _HOURLY_PUSH_SENTENCES
+
 _rng = random.SystemRandom()
-_recent_push_indices: deque[int] = deque(maxlen=10)
+_memory_used_by_day: dict[tuple[int, date], set[int]] = {}
+_memory_last_idx: dict[int, int] = {}
 
 
-def pick_hourly_push_sentence() -> str:
-    """Return a random short, hard-hitting push sentence without repeating recent hours."""
-    candidates = [
-        idx for idx in range(len(_HOURLY_PUSH_SENTENCES)) if idx not in _recent_push_indices
-    ]
+def reset_in_memory_push_history() -> None:
+    """Clear in-memory fallback history (used in unit tests)."""
+    _memory_used_by_day.clear()
+    _memory_last_idx.clear()
+
+
+def pick_hourly_push_sentence(
+    *,
+    chat_id: int | None = None,
+    task_date: date | None = None,
+    storage: Storage | None = None,
+) -> str:
+    """Select a random tough-love accountability sentence without consecutive or same-day repeats."""
+    total_pool = len(_HOURLY_PUSH_SENTENCES)
+    target_day = task_date or date.today()
+    uid = chat_id if chat_id is not None else 0
+
+    if storage is not None and chat_id is not None:
+        used_today, last_idx = storage.get_accountability_history(chat_id, target_day)
+        excluded = set(used_today)
+        if last_idx is not None:
+            excluded.add(last_idx)
+        candidates = [idx for idx in range(total_pool) if idx not in excluded]
+        if not candidates:
+            storage.clear_day_accountability_history(chat_id, target_day)
+            candidates = [idx for idx in range(total_pool) if idx != last_idx] or list(
+                range(total_pool)
+            )
+        chosen = _rng.choice(candidates)
+        storage.record_accountability_sentence(chat_id, target_day, chosen)
+        return _HOURLY_PUSH_SENTENCES[chosen]
+
+    # Prune stale in-memory days for this user so history resets automatically each new day
+    for key in [k for k in _memory_used_by_day if k[0] == uid and k[1] != target_day]:
+        _memory_used_by_day.pop(key, None)
+
+    used_set = _memory_used_by_day.setdefault((uid, target_day), set())
+    last_idx = _memory_last_idx.get(uid)
+    excluded = set(used_set)
+    if last_idx is not None:
+        excluded.add(last_idx)
+
+    candidates = [idx for idx in range(total_pool) if idx not in excluded]
     if not candidates:
-        _recent_push_indices.clear()
-        candidates = list(range(len(_HOURLY_PUSH_SENTENCES)))
+        used_set.clear()
+        candidates = [idx for idx in range(total_pool) if idx != last_idx] or list(
+            range(total_pool)
+        )
+
     chosen = _rng.choice(candidates)
-    _recent_push_indices.append(chosen)
+    used_set.add(chosen)
+    _memory_last_idx[uid] = chosen
     return _HOURLY_PUSH_SENTENCES[chosen]
+
+
+def extract_hourly_push_sentence(rendered_text: str | None) -> str | None:
+    """Extract the existing accountability sentence from a rendered hourly message during in-place edits."""
+    if not rendered_text:
+        return None
+    lines = [ln.strip() for ln in rendered_text.splitlines() if ln.strip()]
+    if len(lines) >= 2 and lines[0].startswith("━━━━"):
+        candidate = lines[1]
+        if not candidate.startswith("🏆 ALL TASKS COMPLETED"):
+            return candidate
+    return None
 
 
 def category_icon(category: str) -> str:
@@ -151,14 +253,24 @@ def _format_task_line(idx: int, task: ChoreTask, *, strike_done: bool = True) ->
     return f"{idx}. {icon} {title_part}{cat_part}"
 
 
-def _format_hourly_pending_line(idx: int, task: ChoreTask) -> str:
-    icon = task_action_icon(task.title, task.category)
+def hourly_progress_squares(completed: int, total: int, width: int = 10) -> str:
+    """Render the 10-square green/white progress bar for hourly accountability notifications."""
+    if total <= 0:
+        return "⬜️" * width
+    ratio = max(0.0, min(1.0, completed / total))
+    filled = round(ratio * width)
+    return "🟩" * filled + "⬜️" * (width - filled)
+
+
+def _format_hourly_task_line(idx: int, task: ChoreTask) -> str:
+    icon = "✅" if task.done else "⬜️"
     safe_title = html.escape(task.title)
+    title_part = safe_title if task.done else f"<b>{safe_title}</b>"
     cat_part = ""
     if task.category.strip():
         cat_icon = category_icon(task.category)
         cat_part = f"  <i>[{cat_icon} {html.escape(task.category.strip())}]</i>"
-    return f"{idx}. {icon} <b>{safe_title}</b>{cat_part}"
+    return f"{idx}. {icon} {title_part}{cat_part}"
 
 
 def format_welcome(
@@ -202,60 +314,90 @@ def format_welcome(
 
 def format_hourly_briefing(
     summary: DaySummary,
-    now: datetime,
+    now: datetime | None = None,
     *,
     from_cache: bool = False,
     push_sentence: str | None = None,
+    chat_id: int | None = None,
+    storage: Storage | None = None,
 ) -> str:
-    del now  # Greeting and date/time intentionally replaced by strong pushing sentence
-    cache_note = "\n<i>⚠️ Offline cache (Google Sheet temporarily unavailable)</i>" if from_cache else ""
+    """Format the hourly accountability notification (no manual date, time, or 'Good Morning' header)."""
+    del now  # Manual date/time and 'Good Morning — Hourly Focus' intentionally excluded
+    cache_note = (
+        "\n\n<i>⚠️ Offline cache (Google Docs temporarily unavailable)</i>" if from_cache else ""
+    )
 
     if summary.total == 0:
-        push_line = html.escape(push_sentence or pick_hourly_push_sentence())
+        chosen = push_sentence or pick_hourly_push_sentence(
+            chat_id=chat_id,
+            task_date=summary.task_date,
+            storage=storage,
+        )
         return (
-            f"<b>{push_line}</b>{cache_note}\n\n"
-            f"📭 <b>No chores found for {format_date_short(summary.task_date)}</b> in your Google Sheet.\n\n"
-            f"<i>Write today's tasks in your sheet under Day <code>{format_date_short(summary.task_date)}</code> "
-            f"and start executing!</i>"
+            f"{HOURLY_DIVIDER}\n\n"
+            f"<b>{html.escape(chosen)}</b>\n\n"
+            f"{HOURLY_DIVIDER}\n\n"
+            f"📭 <b>No chores have been added for today yet.</b>\n\n"
+            f"Add today's tasks in your Google Docs file and tap <b>🔄 Refresh</b> below."
+            f"{cache_note}"
         )
 
-    pending_tasks = [t for t in summary.tasks if not t.done]
-    done_tasks = [t for t in summary.tasks if t.done]
-
-    if pending_tasks:
-        top_banner = f"<b>{html.escape(push_sentence or pick_hourly_push_sentence())}</b>"
-        bar_icon = "📊"
-    else:
-        top_banner = "🏆 <b>Relentless execution — every single mission for today is complete!</b>"
-        bar_icon = "🏅"
-
-    lines = [
-        top_banner + cache_note,
-        "",
-        f"{bar_icon} {progress_bar(summary.completed, summary.total)}",
-        "",
+    bar = hourly_progress_squares(summary.completed, summary.total)
+    pct_line = f"<b>{summary.percent}% COMPLETED ({summary.completed}/{summary.total})</b>"
+    task_lines = [
+        _format_hourly_task_line(idx, task) for idx, task in enumerate(summary.tasks, start=1)
     ]
 
-    if pending_tasks:
-        lines.append(f"🔥 <b>Focus Missions ({len(pending_tasks)} remaining):</b>")
-        for idx, task in enumerate(summary.tasks, start=1):
-            if not task.done:
-                lines.append(_format_hourly_pending_line(idx, task))
-    else:
-        lines.append("🎉 <b>All chores for today are done!</b>")
+    if summary.pending == 0:
+        lines = [
+            HOURLY_DIVIDER,
+            "",
+            "🏆 <b>ALL TASKS COMPLETED!</b>",
+            "",
+            "🔥 <b>Excellent work! You kept your promises to yourself.</b>" + cache_note,
+            "",
+            HOURLY_DIVIDER,
+            "",
+            "📊 <b>DAILY PROGRESS</b>",
+            "",
+            bar,
+            "",
+            pct_line,
+            "",
+            "🎯 <b>YOUR TASKS — 0 REMAINING</b>",
+            "",
+            *task_lines,
+            "",
+            HOURLY_DIVIDER,
+        ]
+        return "\n".join(lines)
 
-    if done_tasks and pending_tasks:
-        lines.append("")
-        lines.append(f"☑️ <b>Crushed Today ({len(done_tasks)}):</b>")
-        for task in done_tasks:
-            lines.append(f"• ✔️ <s>{html.escape(task.title)}</s>")
-
-    lines.append("")
-    if pending_tasks:
-        lines.append("👇 <i>Tap <b>“✅ Tick / Check Off”</b> below the moment you finish one!</i>")
-    else:
-        lines.append("✨ <i>Elite consistency today — keep that standard high.</i>")
-
+    chosen = push_sentence or pick_hourly_push_sentence(
+        chat_id=chat_id,
+        task_date=summary.task_date,
+        storage=storage,
+    )
+    lines = [
+        HOURLY_DIVIDER,
+        "",
+        f"<b>{html.escape(chosen)}</b>" + cache_note,
+        "",
+        HOURLY_DIVIDER,
+        "",
+        "📊 <b>DAILY PROGRESS</b>",
+        "",
+        bar,
+        "",
+        pct_line,
+        "",
+        f"🎯 <b>YOUR TASKS — {summary.pending} REMAINING</b>",
+        "",
+        *task_lines,
+        "",
+        HOURLY_DIVIDER,
+        "",
+        "💪 <b>Complete your tasks. No excuses.</b>",
+    ]
     return "\n".join(lines)
 
 
@@ -382,7 +524,7 @@ def format_settings(
     two_way_enabled: bool,
 ) -> str:
     hourly_status = "🟢 ON" if settings.hourly_enabled else "🔴 OFF"
-    window_str = f"{settings.active_start_hour:02d}:00 – {settings.active_end_hour:02d}:59"
+    window_str = f"{settings.active_start_hour:02d}:00 – {settings.active_end_hour:02d}:00"
     checkin_str = f"{settings.checkin_hour:02d}:{settings.checkin_minute:02d}"
 
     empty_map = {
@@ -425,7 +567,7 @@ def format_help(checkin_time: str, tz_name: str) -> str:
         "• /sync — Force refresh from Google Sheets right now\n"
         "• /settings — Configure hourly window, check-in time &amp; snooze\n\n"
         f"<b>Schedule:</b>\n"
-        f"• ⏰ Every hour from <b>07:00</b> until end of day — sends remaining tasks with a push\n"
+        f"• ⏰ Every hour from <b>07:00</b> to <b>23:00</b> — sends daily tasks, progress, and an accountability push\n"
         f"• 🌙 Daily at <b>{html.escape(checkin_time)}</b> (<code>{html.escape(tz_name)}</code>) — "
         f"interactive checklist to tick everything you completed\n\n"
         "<b>Google Sheet Format:</b>\n"

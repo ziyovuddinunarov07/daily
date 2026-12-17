@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import json
@@ -13,6 +14,7 @@ import re
 import time
 from typing import Any
 from urllib.parse import urlparse
+import xml.etree.ElementTree as ET
 
 import httpx
 
@@ -200,20 +202,22 @@ NEWS_CATEGORIES: dict[str, NewsCategorySpec] = {
             "troop",
             "defense",
             "defence",
-            "strike",
+            "airstrike",
             "missile",
             "drone",
             "army",
             "navy",
             "nato",
-            "security",
             "border",
             "peace",
-            "attack",
+            "peacekeeper",
+            "armed",
+            "artillery",
             "forces",
             "sanction",
             "hostage",
             "frontline",
+            "invasion",
         ),
         lookback_hours=72,
         gnews_category="world",
@@ -493,6 +497,130 @@ _NON_BREAKING_TRIVIAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PURE_SPORTS_HEADLINE_RE = re.compile(
+    r"\b(?:intercontinental cup|champions league|premier league|europa league|hat-trick|quarter-final|semi-final|goalscorer|free-kick|penalty shootout)\b",
+    re.IGNORECASE,
+)
+
+_ALLEGATION_OR_DEVELOPING_RE = re.compile(
+    r"\b(?:alleged|alleges|alleging|allegation|claimed|claims|claiming|accused|accuses|unconfirmed|unverified|disputed|denied|denies|reportedly|initial reports|developing story)\b",
+    re.IGNORECASE,
+)
+
+_PLACEHOLDER_API_KEYS: frozenset[str] = frozenset(
+    {
+        "your_new_api_key_here",
+        "your_api_key",
+        "your_api_key_here",
+        "your_world_news_api_key_here",
+        "paste_your_key_here",
+        "changeme",
+        "replace_me",
+    }
+)
+
+# Curated Tier-1 international RSS/Atom feeds (used when NEWS_PROVIDER=rss or no API key is set)
+_RSS_FEEDS_BY_CATEGORY: dict[str, tuple[tuple[str, str], ...]] = {
+    "breaking": (
+        ("https://feeds.bbci.co.uk/news/world/rss.xml", "BBC News"),
+        ("https://www.theguardian.com/world/rss", "The Guardian"),
+        ("https://www.aljazeera.com/xml/rss/all.xml", "Al Jazeera"),
+        ("https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "The New York Times"),
+        ("https://rss.dw.com/xml/rss-en-world", "Deutsche Welle"),
+    ),
+    "latest": (
+        ("https://feeds.bbci.co.uk/news/world/rss.xml", "BBC News"),
+        ("https://www.theguardian.com/world/rss", "The Guardian"),
+        ("https://www.aljazeera.com/xml/rss/all.xml", "Al Jazeera"),
+        ("https://www.france24.com/en/rss", "France 24"),
+        (
+            "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362",
+            "CNBC",
+        ),
+    ),
+    "world": (
+        ("https://feeds.bbci.co.uk/news/world/rss.xml", "BBC News"),
+        ("https://www.theguardian.com/world/rss", "The Guardian"),
+        ("https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "The New York Times"),
+        ("https://www.aljazeera.com/xml/rss/all.xml", "Al Jazeera"),
+        ("https://feeds.npr.org/1004/rss.xml", "NPR"),
+    ),
+    "economy": (
+        ("https://www.theguardian.com/business/economics/rss", "The Guardian"),
+        (
+            "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
+            "CNBC",
+        ),
+        (
+            "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
+            "CNBC",
+        ),
+        ("https://rss.nytimes.com/services/xml/rss/nyt/Economy.xml", "The New York Times"),
+        ("https://feeds.bbci.co.uk/news/business/rss.xml", "BBC News"),
+    ),
+    "business": (
+        ("https://www.theguardian.com/uk/business/rss", "The Guardian"),
+        (
+            "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10001147",
+            "CNBC",
+        ),
+        ("https://rss.nytimes.com/services/xml/rss/nyt/Business.xml", "The New York Times"),
+        ("https://feeds.bbci.co.uk/news/business/rss.xml", "BBC News"),
+        ("https://rss.dw.com/xml/rss-en-bus", "Deutsche Welle"),
+    ),
+    "conflicts": (
+        ("https://www.theguardian.com/world/rss", "The Guardian"),
+        ("https://www.aljazeera.com/xml/rss/all.xml", "Al Jazeera"),
+        ("https://feeds.bbci.co.uk/news/world/rss.xml", "BBC News"),
+        ("https://www.france24.com/en/rss", "France 24"),
+        (
+            "https://news.un.org/feed/subscribe/en/news/topic/peace-and-security/rss.xml",
+            "United Nations",
+        ),
+    ),
+    "politics": (
+        ("https://www.theguardian.com/world/rss", "The Guardian"),
+        ("https://www.theguardian.com/politics/rss", "The Guardian"),
+        ("https://feeds.bbci.co.uk/news/politics/rss.xml", "BBC News"),
+        ("https://rss.nytimes.com/services/xml/rss/nyt/Politics.xml", "The New York Times"),
+        ("https://rss.politico.com/politics-news.xml", "Politico"),
+    ),
+    "sports": (
+        ("https://feeds.bbci.co.uk/sport/football/rss.xml", "BBC News"),
+        ("https://feeds.bbci.co.uk/sport/rss.xml", "BBC News"),
+        ("https://www.theguardian.com/football/rss", "The Guardian"),
+        ("https://www.theguardian.com/uk/sport/rss", "The Guardian"),
+        ("https://www.espn.com/espn/rss/news", "ESPN"),
+    ),
+    "tech": (
+        ("https://www.theguardian.com/uk/technology/rss", "The Guardian"),
+        ("https://feeds.arstechnica.com/arstechnica/index", "Ars Technica"),
+        ("https://techcrunch.com/feed/", "TechCrunch"),
+        ("https://www.theverge.com/rss/index.xml", "The Verge"),
+        ("https://www.technologyreview.com/feed/", "MIT Technology Review"),
+        ("https://feeds.bbci.co.uk/news/technology/rss.xml", "BBC News"),
+    ),
+    "science": (
+        ("https://www.theguardian.com/science/rss", "The Guardian"),
+        ("https://www.sciencedaily.com/rss/top/science.xml", "ScienceDaily"),
+        ("https://www.space.com/feeds/all", "Space.com"),
+        ("https://feeds.bbci.co.uk/news/science_and_environment/rss.xml", "BBC News"),
+        ("https://rss.nytimes.com/services/xml/rss/nyt/Science.xml", "The New York Times"),
+    ),
+}
+
+_RSS_FEEDS_BY_LANGUAGE: dict[str, tuple[tuple[str, str], ...]] = {
+    "ru": (
+        ("https://feeds.bbci.co.uk/russian/rss.xml", "BBC News"),
+        ("https://rss.dw.com/xml/rss-ru-all", "Deutsche Welle"),
+    ),
+    "uz": (
+        ("https://feeds.bbci.co.uk/uzbek/lat/rss.xml", "BBC News"),
+    ),
+}
+
+_BLOCK_HTML_TAG_RE = re.compile(r"</?(?:p|div|li|ul|ol|br|h[1-6]|tr|blockquote)\b[^>]*>", re.IGNORECASE)
+
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _TRAILING_CHARS_RE = re.compile(r"\s*\[\+\d+\s*chars?\]\s*$", re.IGNORECASE)
@@ -651,17 +779,34 @@ def is_clickbait_or_junk(title: str) -> bool:
     return False
 
 
+def normalize_news_api_key(raw: str | None) -> str | None:
+    """Strip whitespace and reject placeholder sample API keys."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in _PLACEHOLDER_API_KEYS:
+        return None
+    return cleaned
+
+
 def _clean_raw_prose(raw: str) -> str:
     if not raw:
         return ""
     text = html.unescape(raw)
+    text = _BLOCK_HTML_TAG_RE.sub("\n", text)
     text = _HTML_TAG_RE.sub(" ", text)
     text = _TRAILING_CHARS_RE.sub("", text)
     text = _URL_RE.sub("", text)
     text = text.replace("\r", "\n")
     paragraphs = [re.sub(r"[ \t]+", " ", p).strip() for p in text.split("\n")]
-    paragraphs = [p for p in paragraphs if p]
-    joined = " ".join(paragraphs)
+    normalized_paragraphs: list[str] = []
+    for p in paragraphs:
+        if not p:
+            continue
+        if p[-1] not in ".!?:;" and len(p) > 25:
+            p = p + "."
+        normalized_paragraphs.append(p)
+    joined = " ".join(normalized_paragraphs)
     joined = _WIRE_DATELINE_RE.sub("", joined).strip()
     return re.sub(r"\s+", " ", joined).strip()
 
@@ -781,21 +926,22 @@ def synthesize_neutral_summary(
                 "Initial international wire dispatches reported this development; further verified details are pending."
             )
 
-    if (
-        include_corroboration_note
-        and len(corroborated_sources) >= 1
-        and len(selected) < 5
-    ):
-        listed = ", ".join(corroborated_sources[:2])
-        note = f"Independently reported across multiple outlets including {listed}."
-        if current_chars + 1 + len(note) <= max_chars + 70:
-            selected.append(note)
+    if include_corroboration_note and len(selected) < 5:
+        if len(corroborated_sources) >= 1:
+            listed = ", ".join(corroborated_sources[:2])
+            note = f"Independently reported across multiple outlets including {listed}."
+            if current_chars + 1 + len(note) <= max_chars + 70:
+                selected.append(note)
+        elif _ALLEGATION_OR_DEVELOPING_RE.search(f"{clean_title} {' '.join(selected)}"):
+            note = "Includes attributed claims or developing reports pending independent verification."
+            if current_chars + 1 + len(note) <= max_chars + 70:
+                selected.append(note)
 
     return " ".join(selected)
 
 
 def parse_publish_datetime(raw: str | None) -> datetime | None:
-    """Parse API UTC timestamps into timezone-aware UTC datetimes."""
+    """Parse API or RSS/Atom timestamps into timezone-aware UTC datetimes."""
     if not raw or not raw.strip():
         return None
     value = raw.strip()
@@ -814,6 +960,15 @@ def parse_publish_datetime(raw: str | None) -> datetime | None:
             return parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
     except ValueError:
+        pass
+
+    # RFC 2822 / RSS 2.0 pubDate format (e.g. "Thu, 17 Dec 2026 07:30:00 GMT")
+    try:
+        rfc_dt = parsedate_to_datetime(value)
+        if rfc_dt.tzinfo is None:
+            return rfc_dt.replace(tzinfo=timezone.utc)
+        return rfc_dt.astimezone(timezone.utc)
+    except (TypeError, ValueError, IndexError):
         return None
 
 
@@ -829,6 +984,7 @@ class _RawCandidate:
     published_at: datetime
     tokens: frozenset[str]
     corroborated_by: list[str]
+    corroborated_texts: list[str] = field(default_factory=list)
 
 
 def _serialize_articles(articles: list[NewsArticle]) -> str:
@@ -881,6 +1037,102 @@ class NewsApiError(Exception):
         self.user_message = message
 
 
+def _local_xml_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def parse_rss_xml(
+    xml_text: str,
+    *,
+    default_publisher: str,
+    cutoff: datetime,
+    max_utc: datetime,
+) -> list[_RawCandidate]:
+    """Parse RSS 2.0 or Atom XML feed text into normalized _RawCandidate items."""
+    cleaned_xml = xml_text.lstrip("\ufeff").strip()
+    if not cleaned_xml:
+        return []
+    try:
+        root = ET.fromstring(cleaned_xml)
+    except ET.ParseError:
+        return []
+
+    candidates: list[_RawCandidate] = []
+    for elem in root.iter():
+        elem_tag = _local_xml_tag(elem.tag)
+        if elem_tag not in {"item", "entry"}:
+            continue
+
+        title_raw = ""
+        link_url = ""
+        guid_raw = ""
+        source_raw = ""
+        pub_dt: datetime | None = None
+        summary_parts: list[str] = []
+        content_parts: list[str] = []
+
+        for child in elem:
+            ctag = _local_xml_tag(child.tag)
+            ctext = "".join(child.itertext()).strip() if ctag == "title" else (child.text or "").strip()
+
+            if ctag == "title" and ctext and not title_raw:
+                title_raw = ctext
+            elif ctag == "link":
+                rel = child.attrib.get("rel", "alternate").lower()
+                href = (child.attrib.get("href") or ctext).strip()
+                if href and (not link_url or rel == "alternate"):
+                    link_url = href
+            elif ctag in {"description", "summary"} and ctext:
+                summary_parts.append(ctext)
+            elif ctag in {"encoded", "content"} and ctext:
+                content_parts.append(ctext)
+            elif ctag in {"pubdate", "published", "updated", "date"} and ctext and pub_dt is None:
+                pub_dt = parse_publish_datetime(ctext)
+            elif ctag in {"guid", "id"} and ctext and not guid_raw:
+                guid_raw = ctext
+            elif ctag == "source" and ctext and not source_raw:
+                source_raw = ctext
+
+        title = _clean_raw_prose(title_raw)
+        if not title or is_clickbait_or_junk(title):
+            continue
+        if pub_dt is None:
+            continue
+        if pub_dt < cutoff - timedelta(hours=2) or pub_dt > max_utc + timedelta(minutes=15):
+            continue
+
+        source_name, tier, is_blocked = extract_publisher_info(
+            link_url, source_raw or default_publisher
+        )
+        if is_blocked:
+            continue
+
+        raw_summary = "\n".join(summary_parts)
+        raw_text = "\n".join(content_parts)
+        if len(_clean_raw_prose(raw_summary)) < 25 and len(_clean_raw_prose(raw_text)) < 40:
+            continue
+
+        article_id = hashlib.sha1(
+            (link_url or guid_raw or title).encode("utf-8")
+        ).hexdigest()[:12]
+        candidates.append(
+            _RawCandidate(
+                article_id=article_id,
+                title=title,
+                raw_summary=raw_summary,
+                raw_text=raw_text,
+                url=link_url,
+                source_name=source_name,
+                source_tier=tier,
+                published_at=pub_dt,
+                tokens=_significant_tokens(title),
+                corroborated_by=[],
+            )
+        )
+
+    return candidates
+
+
 class NewsService:
     """Async international news service with SQLite caching, deduplication, and pagination support."""
 
@@ -894,13 +1146,15 @@ class NewsService:
         cache_minutes: int = 15,
         timeout_seconds: float = 15.0,
         http_client: httpx.AsyncClient | None = None,
+        enable_rss_fallback: bool = True,
     ) -> None:
-        self.api_key = api_key.strip() if api_key and api_key.strip() else None
+        self.api_key = normalize_news_api_key(api_key)
         self.storage = storage
         self.provider = provider.lower().strip() or "worldnews"
         self.language = language.lower().strip() or "en"
         self.cache_ttl = timedelta(minutes=max(1, cache_minutes))
         self.timeout_seconds = timeout_seconds
+        self.enable_rss_fallback = enable_rss_fallback
 
         self._external_client = http_client is not None
         self._client: httpx.AsyncClient | None = http_client
@@ -914,19 +1168,37 @@ class NewsService:
                 follow_redirects=True,
                 timeout=httpx.Timeout(self.timeout_seconds),
                 headers={
-                    "Accept": "application/json",
+                    "Accept": "application/json, application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
                     "User-Agent": "DailyChoresWorldNewsBot/1.0",
                 },
             )
         return self._client
+
+    def _effective_provider(self) -> str | None:
+        if self.provider == "rss":
+            return "rss"
+        if self.api_key:
+            return self.provider
+        if self.enable_rss_fallback:
+            return "rss"
+        return None
+
+    def reset_refresh_cooldowns(self, chat_id: int | None = None) -> None:
+        """Reset seen-story rotation state for a user when refreshing from the main News dashboard."""
+        if chat_id is None:
+            self._seen_by_user_cat.clear()
+            return
+        for key in [k for k in self._seen_by_user_cat if k[0] == chat_id]:
+            self._seen_by_user_cat.pop(key, None)
 
     async def close(self) -> None:
         if not self._external_client and self._client is not None and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
 
-    def _cache_key(self, category_key: str, language: str) -> str:
-        return f"{self.provider}:{language}:{category_key}"
+    def _cache_key(self, category_key: str, language: str, provider_override: str | None = None) -> str:
+        active = provider_override or self._effective_provider() or self.provider
+        return f"{active}:{language}:{category_key}"
 
     def _lock_for(self, key: str) -> asyncio.Lock:
         lock = self._locks.get(key)
@@ -975,9 +1247,9 @@ class NewsService:
 
         lang = (language or self.language).lower().strip() or "en"
         current_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        c_key = self._cache_key(category_key, lang)
+        effective_provider = self._effective_provider()
 
-        if not self.api_key:
+        if effective_provider is None:
             return NewsFeedResult(
                 category_key=category_key,
                 articles=[],
@@ -987,6 +1259,8 @@ class NewsService:
                     "Add NEWS_API_KEY to your .env file and restart the bot."
                 ),
             )
+
+        c_key = self._cache_key(category_key, lang, provider_override=effective_provider)
 
         async with self._lock_for(c_key):
             cached = self.storage.get_news_cache(c_key)
@@ -1023,7 +1297,9 @@ class NewsService:
                 )
 
             try:
-                fresh_articles = await self._fetch_from_provider(spec, lang, current_utc)
+                fresh_articles = await self._fetch_from_provider(
+                    spec, lang, current_utc, provider_name=effective_provider
+                )
                 self._last_live_fetch_mono[c_key] = time.monotonic()
                 self.storage.set_news_cache(
                     c_key, _serialize_articles(fresh_articles), current_utc
@@ -1054,6 +1330,26 @@ class NewsService:
                         error_message=exc.user_message,
                         fetched_at=cached_at,
                     )
+                if (
+                    exc.kind == "rate_limit"
+                    and effective_provider != "rss"
+                    and self.enable_rss_fallback
+                ):
+                    try:
+                        rss_articles = await self._fetch_rss(spec, lang, current_utc)
+                        if rss_articles:
+                            rss_key = self._cache_key(category_key, lang, provider_override="rss")
+                            self.storage.set_news_cache(
+                                rss_key, _serialize_articles(rss_articles), current_utc
+                            )
+                            return NewsFeedResult(
+                                category_key=category_key,
+                                articles=rss_articles,
+                                from_cache=False,
+                                fetched_at=current_utc,
+                            )
+                    except Exception:
+                        pass
                 return NewsFeedResult(
                     category_key=category_key,
                     articles=[],
@@ -1085,14 +1381,69 @@ class NewsService:
         spec: NewsCategorySpec,
         lang: str,
         now_utc: datetime,
+        *,
+        provider_name: str | None = None,
     ) -> list[NewsArticle]:
-        if self.provider == "worldnews":
+        active = provider_name or self._effective_provider() or self.provider
+        if active == "worldnews":
             return await self._fetch_worldnews(spec, lang, now_utc)
-        if self.provider == "gnews":
+        if active == "gnews":
             return await self._fetch_gnews(spec, lang, now_utc)
-        if self.provider == "newsdata":
+        if active == "newsdata":
             return await self._fetch_newsdata(spec, lang, now_utc)
-        raise NewsApiError("api_error", f"Unsupported news provider '{self.provider}'.")
+        if active == "rss":
+            return await self._fetch_rss(spec, lang, now_utc)
+        raise NewsApiError("api_error", f"Unsupported news provider '{active}'.")
+
+    async def _fetch_rss(
+        self,
+        spec: NewsCategorySpec,
+        lang: str,
+        now_utc: datetime,
+    ) -> list[NewsArticle]:
+        """Fetch live international stories concurrently from curated Tier-1 RSS/Atom feeds."""
+        feeds: list[tuple[str, str]] = []
+        if lang in _RSS_FEEDS_BY_LANGUAGE:
+            feeds.extend(_RSS_FEEDS_BY_LANGUAGE[lang])
+        feeds.extend(_RSS_FEEDS_BY_CATEGORY.get(spec.key, _RSS_FEEDS_BY_CATEGORY["world"]))
+
+        cutoff = now_utc - timedelta(hours=max(spec.lookback_hours, 36))
+        client = await self._get_client()
+
+        async def _pull_single_feed(feed_url: str, default_pub: str) -> tuple[bool, list[_RawCandidate]]:
+            try:
+                resp = await client.get(feed_url)
+                if resp.status_code >= 400:
+                    return False, []
+                items = parse_rss_xml(
+                    resp.text,
+                    default_publisher=default_pub,
+                    cutoff=cutoff,
+                    max_utc=now_utc,
+                )
+                return True, items
+            except Exception as exc:
+                logger.debug("RSS feed %s unavailable: %s", feed_url, exc)
+                return False, []
+
+        results = await asyncio.gather(
+            *(_pull_single_feed(url, pub) for url, pub in feeds)
+        )
+        any_succeeded = any(ok for ok, _ in results)
+        if not any_succeeded:
+            raise NewsApiError(
+                "api_error",
+                "Could not connect to international news feeds right now. Please try again shortly.",
+            )
+
+        candidates: list[_RawCandidate] = []
+        for _, batch in results:
+            for item in batch:
+                if spec.key == "breaking" and _NON_BREAKING_TRIVIAL_RE.search(item.title):
+                    continue
+                candidates.append(item)
+
+        return self._finalize_articles(candidates, spec, now_utc)
 
     async def _request_json(
         self,
@@ -1446,6 +1797,11 @@ class NewsService:
         if not candidates:
             return []
 
+        if spec.key in {"world", "breaking", "politics", "conflicts"}:
+            non_sports = [c for c in candidates if not _PURE_SPORTS_HEADLINE_RE.search(c.title)]
+            if len(non_sports) >= 3:
+                candidates = non_sports
+
         # Topical relevance filter (when English or matching terms exist)
         if spec.relevance_terms:
             relevant = [
@@ -1488,6 +1844,9 @@ class NewsService:
                     and cand.source_name not in matched_cluster.corroborated_by
                 ):
                     matched_cluster.corroborated_by.append(cand.source_name)
+                extra_prose = f"{cand.raw_summary} {cand.raw_text}".strip()
+                if extra_prose and len(matched_cluster.corroborated_texts) < 3:
+                    matched_cluster.corroborated_texts.append(extra_prose)
                 continue
 
             if norm_url:
@@ -1520,10 +1879,13 @@ class NewsService:
         articles: list[NewsArticle] = []
         for item in clusters[:25]:
             corroborated = tuple(item.corroborated_by[:3])
+            combined_text = item.raw_text
+            if item.corroborated_texts:
+                combined_text = "\n".join([item.raw_text, *item.corroborated_texts]).strip()
             summary = synthesize_neutral_summary(
                 title=item.title,
                 raw_summary=item.raw_summary,
-                raw_text=item.raw_text,
+                raw_text=combined_text,
                 corroborated_sources=corroborated,
                 include_corroboration_note=show_corroboration,
             )

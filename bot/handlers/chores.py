@@ -11,7 +11,13 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
 from bot.config import Config
-from bot.formatter import format_checklist, format_hourly_briefing, format_stats
+from bot.formatter import (
+    extract_hourly_push_sentence,
+    format_checklist,
+    format_hourly_briefing,
+    format_stats,
+    pick_hourly_push_sentence,
+)
 from bot.keyboards import (
     BTN_CHECKIN,
     BTN_STATS,
@@ -225,13 +231,17 @@ async def on_chore_callback(
     elif act == "none":
         await set_all_done_and_sync_back(sheets, storage, chat_id, target_date, done=False)
         toast = "⬜ All tasks reset"
-    elif act in {"sync", "day", "open"}:
+    elif act in {"sync", "day", "open", "pick"}:
         sync_res = await sync_user_day(
             sheets, storage, chat_id, target_date, force=(act == "sync")
         )
         from_cache = sync_res.from_cache
         if act == "sync":
-            toast = "⚠️ Offline cache" if from_cache else "🔄 Synced from Google Sheet!"
+            toast = "⚠️ Offline cache" if from_cache else "🔄 Refreshed from Google Docs!"
+        elif act == "pick":
+            toast = "Select tasks to check off"
+    elif act == "collapse":
+        toast = ""
     elif act == "save":
         summary = storage.get_day_summary(chat_id, target_date)
         text = format_checklist(summary, is_checkin=True, confirmed=True)
@@ -249,12 +259,23 @@ async def on_chore_callback(
 
     summary = storage.get_day_summary(chat_id, target_date)
 
-    if view == "h" and act == "sync":
-        text = format_hourly_briefing(summary, now, from_cache=from_cache)
+    if view in {"h", "hp"}:
+        is_picking = (view == "hp" or act == "pick") and act != "collapse" and summary.total > 0
+        preserved_sentence = extract_hourly_push_sentence(callback.message.text)
+        text = format_hourly_briefing(
+            summary,
+            now,
+            from_cache=from_cache,
+            push_sentence=preserved_sentence,
+            chat_id=chat_id,
+            storage=storage,
+        )
         markup = hourly_briefing_keyboard(
             target_date,
             has_tasks=summary.total > 0,
             sheet_url=config.sheet_edit_url,
+            summary=summary,
+            picking=is_picking,
         )
     else:
         is_checkin = view == "c"
@@ -296,9 +317,28 @@ async def on_notify_callback(
     if callback_data.act == "snz2":
         from datetime import timedelta
 
+        user = storage.get_user(chat_id)
+        start_h = user.active_start_hour if user else config.reminder_start_hour
+        end_h = user.active_end_hour if user else config.reminder_end_hour
         until = now + timedelta(hours=2)
         storage.update_user_settings(chat_id, snoozed_until=until)
-        await callback.answer(f"🔕 Hourly reminders snoozed until {until.strftime('%H:%M')}")
+        outside_window = (
+            start_h <= end_h
+            and (
+                until.date() > now.date()
+                or until.hour > end_h
+                or (until.hour == end_h and until.minute > 0)
+                or until.hour < start_h
+            )
+        )
+        if outside_window:
+            await callback.answer(
+                f"🔕 Snoozed — reminders resume at {start_h:02d}:00"
+            )
+        else:
+            await callback.answer(
+                f"🔕 Hourly reminders snoozed until {until.strftime('%H:%M')}"
+            )
         return
 
     if callback_data.act == "mute":
@@ -320,7 +360,19 @@ async def on_notify_callback(
     if callback_data.act == "test_h":
         sync_res = await sync_user_day(sheets, storage, chat_id, target_date, force=True)
         summary = _build_summary(target_date, sync_res.tasks)
-        text = format_hourly_briefing(summary, now, from_cache=sync_res.from_cache)
+        push_sentence = pick_hourly_push_sentence(
+            chat_id=chat_id,
+            task_date=target_date,
+            storage=storage,
+        )
+        text = format_hourly_briefing(
+            summary,
+            now,
+            from_cache=sync_res.from_cache,
+            push_sentence=push_sentence,
+            chat_id=chat_id,
+            storage=storage,
+        )
         markup = hourly_briefing_keyboard(
             target_date,
             has_tasks=summary.total > 0,

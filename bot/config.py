@@ -13,44 +13,70 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 _SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
+_DOC_ID_RE = re.compile(r"/document/d/([a-zA-Z0-9-_]+)")
 _RAW_ID_RE = re.compile(r"^[a-zA-Z0-9-_]{20,}$")
 _GID_RE = re.compile(r"[?&#]gid=(\d+)")
+_PLACEHOLDER_KEYS = {
+    "your_new_api_key_here",
+    "your_api_key",
+    "your_api_key_here",
+    "your_world_news_api_key_here",
+    "paste_your_key_here",
+    "changeme",
+    "replace_me",
+}
 
 
-def extract_sheet_id_and_gid(sheet_url_or_id: str, explicit_gid: str = "") -> tuple[str, str | None]:
-    """Extract Google Spreadsheet ID and optional tab GID from a share URL or ID."""
-    value = sheet_url_or_id.strip()
+def extract_document_source(
+    url_or_id: str, explicit_gid: str = ""
+) -> tuple[str, str | None, str]:
+    """Extract (document_id, optional_gid, doc_kind) from a Google Sheets or Google Docs URL/ID."""
+    value = url_or_id.strip()
     if not value:
         raise ValueError("GOOGLE_SHEET_URL is required and cannot be empty.")
 
-    match = _SHEET_ID_RE.search(value)
-    if match:
-        sheet_id = match.group(1)
+    doc_kind = "spreadsheet"
+    if match := _SHEET_ID_RE.search(value):
+        doc_id = match.group(1)
+    elif doc_match := _DOC_ID_RE.search(value):
+        doc_id = doc_match.group(1)
+        doc_kind = "document"
     elif _RAW_ID_RE.match(value):
-        sheet_id = value
+        doc_id = value
     else:
         raise ValueError(
-            "GOOGLE_SHEET_URL must be a valid Google Sheets URL or spreadsheet ID."
+            "GOOGLE_SHEET_URL must be a valid Google Sheets/Docs URL or document ID."
         )
 
     gid: str | None = explicit_gid.strip() or None
-    if gid is None:
+    if gid is None and doc_kind == "spreadsheet":
         gid_match = _GID_RE.search(value)
         if gid_match:
             gid = gid_match.group(1)
 
-    return sheet_id, gid
+    return doc_id, gid, doc_kind
+
+
+def extract_sheet_id_and_gid(sheet_url_or_id: str, explicit_gid: str = "") -> tuple[str, str | None]:
+    """Extract Google Spreadsheet/Doc ID and optional tab GID from a share URL or ID."""
+    doc_id, gid, _ = extract_document_source(sheet_url_or_id, explicit_gid)
+    return doc_id, gid
+
+
+def parse_time_hhmm(raw: str, *, setting_name: str = "TIME") -> tuple[int, int]:
+    """Parse HH:MM (24-hour) into (hour, minute)."""
+    parts = raw.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid {setting_name} '{raw}'. Expected HH:MM (e.g. 07:00 or 23:00).")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"{setting_name} out of range: '{raw}'.")
+    return hour, minute
 
 
 def parse_checkin_time(raw: str) -> tuple[int, int]:
     """Parse HH:MM (24-hour) into (hour, minute)."""
-    parts = raw.strip().split(":")
-    if len(parts) != 2:
-        raise ValueError(f"Invalid CHECKIN_TIME '{raw}'. Expected HH:MM (e.g. 23:30).")
-    hour, minute = int(parts[0]), int(parts[1])
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(f"CHECKIN_TIME out of range: '{raw}'.")
-    return hour, minute
+    return parse_time_hhmm(raw, setting_name="CHECKIN_TIME")
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -127,9 +153,17 @@ class Config:
     news_language: str = "en"
     news_articles_per_page: int = 5
     news_cache_minutes: int = 15
+    doc_kind: str = "spreadsheet"
+    reminder_start_hour: int = 7
+    reminder_start_minute: int = 0
+    reminder_end_hour: int = 23
+    reminder_end_minute: int = 0
+    reminder_interval_minutes: int = 60
 
     @property
     def csv_export_url(self) -> str:
+        if self.doc_kind == "document":
+            return f"https://docs.google.com/document/d/{self.sheet_id}/export?format=txt"
         base = f"https://docs.google.com/spreadsheets/d/{self.sheet_id}/export?format=csv"
         if self.sheet_gid:
             return f"{base}&gid={self.sheet_gid}"
@@ -137,6 +171,10 @@ class Config:
 
     @property
     def sheet_edit_url(self) -> str:
+        if self.sheet_url.startswith(("https://", "http://")):
+            return self.sheet_url
+        if self.doc_kind == "document":
+            return f"https://docs.google.com/document/d/{self.sheet_id}/edit"
         return f"https://docs.google.com/spreadsheets/d/{self.sheet_id}/edit"
 
 
@@ -150,15 +188,33 @@ def load_config(env_path: Path | None = None) -> Config:
     if not bot_token:
         raise ValueError("TELEGRAM_BOT_TOKEN is required.")
 
-    sheet_url = os.getenv("GOOGLE_SHEET_URL", "").strip()
+    sheet_url = (
+        os.getenv("GOOGLE_SHEET_URL", "").strip()
+        or os.getenv("GOOGLE_DOCS_URL", "").strip()
+    )
     sheet_gid_env = os.getenv("GOOGLE_SHEET_GID", "").strip()
-    sheet_id, sheet_gid = extract_sheet_id_and_gid(sheet_url, sheet_gid_env)
+    sheet_id, sheet_gid, doc_kind = extract_document_source(sheet_url, sheet_gid_env)
 
     timezone_name = os.getenv("TIMEZONE", "Asia/Tashkent").strip() or "Asia/Tashkent"
     tz = ZoneInfo(timezone_name)
 
     checkin_hour, checkin_minute = parse_checkin_time(
         os.getenv("CHECKIN_TIME", "23:30")
+    )
+    reminder_start_hour, reminder_start_minute = parse_time_hhmm(
+        os.getenv("TASK_REMINDER_START", "07:00"),
+        setting_name="TASK_REMINDER_START",
+    )
+    reminder_end_hour, reminder_end_minute = parse_time_hhmm(
+        os.getenv("TASK_REMINDER_END", "23:00"),
+        setting_name="TASK_REMINDER_END",
+    )
+    reminder_interval_minutes = _parse_bounded_int(
+        os.getenv("TASK_REMINDER_INTERVAL"),
+        name="TASK_REMINDER_INTERVAL",
+        default=60,
+        minimum=15,
+        maximum=720,
     )
 
     db_raw = os.getenv("DATABASE_PATH", "data/chores.sqlite3").strip() or "data/chores.sqlite3"
@@ -175,15 +231,19 @@ def load_config(env_path: Path | None = None) -> Config:
     health_host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
     health_port = _parse_optional_port(os.getenv("PORT"))
 
-    news_api_key = (
+    raw_news_key = (
         os.getenv("NEWS_API_KEY", "").strip()
         or os.getenv("WORLD_NEWS_API_KEY", "").strip()
-        or None
+    )
+    news_api_key = (
+        None
+        if (not raw_news_key or raw_news_key.lower() in _PLACEHOLDER_KEYS)
+        else raw_news_key
     )
     news_provider = (os.getenv("NEWS_PROVIDER", "worldnews").strip() or "worldnews").lower()
-    if news_provider not in {"worldnews", "gnews", "newsdata"}:
+    if news_provider not in {"worldnews", "gnews", "newsdata", "rss"}:
         raise ValueError(
-            f"Invalid NEWS_PROVIDER '{news_provider}'. Expected 'worldnews', 'gnews', or 'newsdata'."
+            f"Invalid NEWS_PROVIDER '{news_provider}'. Expected 'worldnews', 'gnews', 'newsdata', or 'rss'."
         )
     news_language = (os.getenv("NEWS_LANGUAGE", "en").strip() or "en").lower()
     news_articles_per_page = _parse_bounded_int(
@@ -201,9 +261,15 @@ def load_config(env_path: Path | None = None) -> Config:
         maximum=180,
     )
 
+    default_edit_url = (
+        f"https://docs.google.com/document/d/{sheet_id}/edit"
+        if doc_kind == "document"
+        else f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
+    )
+
     return Config(
         bot_token=bot_token,
-        sheet_url=sheet_url or f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit",
+        sheet_url=sheet_url or default_edit_url,
         sheet_id=sheet_id,
         sheet_gid=sheet_gid,
         timezone_name=timezone_name,
@@ -224,4 +290,10 @@ def load_config(env_path: Path | None = None) -> Config:
         news_language=news_language,
         news_articles_per_page=news_articles_per_page,
         news_cache_minutes=news_cache_minutes,
+        doc_kind=doc_kind,
+        reminder_start_hour=reminder_start_hour,
+        reminder_start_minute=reminder_start_minute,
+        reminder_end_hour=reminder_end_hour,
+        reminder_end_minute=reminder_end_minute,
+        reminder_interval_minutes=reminder_interval_minutes,
     )

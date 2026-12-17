@@ -82,6 +82,17 @@ class Storage:
                     payload_json TEXT NOT NULL,
                     fetched_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS accountability_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    used_date TEXT NOT NULL,
+                    sentence_idx INTEGER NOT NULL,
+                    used_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_accountability_chat_date
+                    ON accountability_history(chat_id, used_date, id);
                 """
             )
             version_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -137,6 +148,8 @@ class Storage:
         first_name: str = "",
         default_checkin_hour: int = 23,
         default_checkin_minute: int = 30,
+        default_start_hour: int = 7,
+        default_end_hour: int = 23,
     ) -> UserSettings:
         now = self._now_iso()
         with self._conn:
@@ -157,14 +170,17 @@ class Storage:
                     """
                     INSERT INTO users (
                         chat_id, username, first_name,
+                        active_start_hour, active_end_hour,
                         checkin_hour, checkin_minute,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         chat_id,
                         username,
                         first_name,
+                        default_start_hour,
+                        default_end_hour,
                         default_checkin_hour,
                         default_checkin_minute,
                         now,
@@ -511,4 +527,47 @@ class Storage:
                     fetched_at = excluded.fetched_at
                 """,
                 (cache_key, payload_json, fetched_at.isoformat(timespec="seconds")),
+            )
+
+    def get_accountability_history(
+        self, chat_id: int, task_date: date
+    ) -> tuple[set[int], int | None]:
+        """Return (indices_used_on_task_date, most_recent_index_overall) for non-repeating accountability selection."""
+        day_rows = self._conn.execute(
+            "SELECT sentence_idx FROM accountability_history WHERE chat_id = ? AND used_date = ?",
+            (chat_id, task_date.isoformat()),
+        ).fetchall()
+        used_today = {int(r["sentence_idx"]) for r in day_rows}
+
+        last_row = self._conn.execute(
+            "SELECT sentence_idx FROM accountability_history WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+        last_idx = int(last_row["sentence_idx"]) if last_row is not None else None
+        return used_today, last_idx
+
+    def record_accountability_sentence(
+        self, chat_id: int, task_date: date, sentence_idx: int
+    ) -> None:
+        """Persist a selected accountability sentence index and prune history older than 14 days."""
+        cutoff_str = (task_date - timedelta(days=14)).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO accountability_history (chat_id, used_date, sentence_idx, used_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (chat_id, task_date.isoformat(), sentence_idx, self._now_iso()),
+            )
+            self._conn.execute(
+                "DELETE FROM accountability_history WHERE used_date < ?",
+                (cutoff_str,),
+            )
+
+    def clear_day_accountability_history(self, chat_id: int, task_date: date) -> None:
+        """Reset today's sentence pool if every sentence in the collection has already been used today."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM accountability_history WHERE chat_id = ? AND used_date = ?",
+                (chat_id, task_date.isoformat()),
             )

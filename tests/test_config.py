@@ -5,22 +5,36 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bot.config import extract_sheet_id_and_gid, load_config, parse_checkin_time
+from bot.config import (
+    extract_document_source,
+    extract_sheet_id_and_gid,
+    load_config,
+    parse_checkin_time,
+    parse_time_hhmm,
+)
 
 
 class ConfigTests(unittest.TestCase):
-    def test_extract_sheet_id_and_gid(self) -> None:
+    def test_extract_sheet_and_doc_sources(self) -> None:
         url = "https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit?usp=sharing#gid=12345"
         sheet_id, gid = extract_sheet_id_and_gid(url)
         self.assertEqual(sheet_id, "1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A")
         self.assertEqual(gid, "12345")
 
+        doc_url = "https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123456/edit"
+        doc_id, doc_gid, doc_kind = extract_document_source(doc_url)
+        self.assertEqual(doc_id, "1AbCdEfGhIjKlMnOpQrStUvWxYz123456")
+        self.assertIsNone(doc_gid)
+        self.assertEqual(doc_kind, "document")
+
         raw_id, raw_gid = extract_sheet_id_and_gid("1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A")
         self.assertEqual(raw_id, "1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A")
         self.assertIsNone(raw_gid)
 
-    def test_parse_checkin_time(self) -> None:
+    def test_parse_checkin_and_reminder_times(self) -> None:
         self.assertEqual(parse_checkin_time("23:30"), (23, 30))
+        self.assertEqual(parse_time_hhmm("07:00", setting_name="TASK_REMINDER_START"), (7, 0))
+        self.assertEqual(parse_time_hhmm("23:00", setting_name="TASK_REMINDER_END"), (23, 0))
         with self.assertRaises(ValueError):
             parse_checkin_time("25:00")
         with self.assertRaises(ValueError):
@@ -33,6 +47,9 @@ class ConfigTests(unittest.TestCase):
                 "TELEGRAM_BOT_TOKEN=999:abc\n"
                 "GOOGLE_SHEET_URL=https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit\n"
                 "TIMEZONE=Asia/Tashkent\n"
+                "TASK_REMINDER_START=07:00\n"
+                "TASK_REMINDER_END=23:00\n"
+                "TASK_REMINDER_INTERVAL=60\n"
                 "CHECKIN_TIME=23:30\n"
                 "ALLOWED_CHAT_IDS=111, 222\n"
                 "NEWS_API_KEY=wn_test_key_123\n"
@@ -46,7 +63,11 @@ class ConfigTests(unittest.TestCase):
                 for k in (
                     "TELEGRAM_BOT_TOKEN",
                     "GOOGLE_SHEET_URL",
+                    "GOOGLE_DOCS_URL",
                     "TIMEZONE",
+                    "TASK_REMINDER_START",
+                    "TASK_REMINDER_END",
+                    "TASK_REMINDER_INTERVAL",
                     "CHECKIN_TIME",
                     "ALLOWED_CHAT_IDS",
                     "PORT",
@@ -73,6 +94,15 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(cfg.news_language, "en")
                 self.assertEqual(cfg.news_articles_per_page, 5)
                 self.assertEqual(cfg.news_cache_minutes, 20)
+                self.assertEqual((cfg.reminder_start_hour, cfg.reminder_start_minute), (7, 0))
+                self.assertEqual((cfg.reminder_end_hour, cfg.reminder_end_minute), (23, 0))
+                self.assertEqual(cfg.reminder_interval_minutes, 60)
+
+                # Placeholder NEWS_API_KEY is normalized to None so keyless fallback activates cleanly
+                os.environ["NEWS_API_KEY"] = "YOUR_NEW_API_KEY_HERE"
+                cfg_placeholder = load_config(env_file)
+                self.assertIsNone(cfg_placeholder.news_api_key)
+                os.environ.pop("NEWS_API_KEY", None)
 
                 os.environ["PORT"] = "10000"
                 cfg_with_port = load_config(env_file)

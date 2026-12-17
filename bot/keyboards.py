@@ -103,7 +103,7 @@ def welcome_inline_keyboard(today: date, sheet_url: str) -> InlineKeyboardMarkup
                 ),
             ],
             [
-                InlineKeyboardButton(text="📄 Open Google Sheet", url=sheet_url),
+                InlineKeyboardButton(text="📄 Open Google Docs", url=sheet_url),
             ],
         ]
     )
@@ -114,15 +114,70 @@ def hourly_briefing_keyboard(
     *,
     has_tasks: bool,
     sheet_url: str,
+    summary: DaySummary | None = None,
+    picking: bool = False,
 ) -> InlineKeyboardMarkup:
     d_str = _compact_date(task_date)
+    if has_tasks and picking and summary is not None and summary.tasks:
+        rows: list[list[InlineKeyboardButton]] = []
+        for idx, task in enumerate(summary.tasks, start=1):
+            icon = "✅" if task.done else "⬜️"
+            label = f"{idx}. {icon} {_truncate_label(task.title)}"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=label,
+                        callback_data=ChoreCb(act="tog", tid=task.id, d=d_str, v="hp").pack(),
+                    )
+                ]
+            )
+        all_done = summary.completed == summary.total
+        bulk_btn = (
+            InlineKeyboardButton(
+                text="⬜️ Untick All",
+                callback_data=ChoreCb(act="none", d=d_str, v="hp").pack(),
+            )
+            if all_done
+            else InlineKeyboardButton(
+                text="☑️ Tick All Done",
+                callback_data=ChoreCb(act="all", d=d_str, v="hp").pack(),
+            )
+        )
+        rows.append(
+            [
+                bulk_btn,
+                InlineKeyboardButton(
+                    text="✔️ Done",
+                    callback_data=ChoreCb(act="collapse", d=d_str, v="h").pack(),
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔄 Refresh",
+                    callback_data=ChoreCb(act="sync", d=d_str, v="hp").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🔕 Snooze 2h",
+                    callback_data=NotifyCb(act="snz2", d=d_str).pack(),
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(text="📄 Open Google Docs", url=sheet_url),
+            ]
+        )
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
     if has_tasks:
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
                         text="✅ Tick / Check Off",
-                        callback_data=ChoreCb(act="open", d=d_str, v="t").pack(),
+                        callback_data=ChoreCb(act="pick", d=d_str, v="h").pack(),
                     ),
                     InlineKeyboardButton(
                         text="🔄 Refresh",
@@ -134,7 +189,7 @@ def hourly_briefing_keyboard(
                         text="🔕 Snooze 2h",
                         callback_data=NotifyCb(act="snz2", d=d_str).pack(),
                     ),
-                    InlineKeyboardButton(text="📄 Open Sheet", url=sheet_url),
+                    InlineKeyboardButton(text="📄 Open Google Docs", url=sheet_url),
                 ],
             ]
         )
@@ -143,14 +198,18 @@ def hourly_briefing_keyboard(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🔄 Check Sheet Again",
+                    text="🔄 Refresh",
                     callback_data=ChoreCb(act="sync", d=d_str, v="h").pack(),
                 ),
-                InlineKeyboardButton(text="📄 Open Sheet", url=sheet_url),
+                InlineKeyboardButton(
+                    text="🔕 Snooze 2h",
+                    callback_data=NotifyCb(act="snz2", d=d_str).pack(),
+                ),
             ],
             [
+                InlineKeyboardButton(text="📄 Open Google Docs", url=sheet_url),
                 InlineKeyboardButton(
-                    text="🔕 Mute Rest of Today",
+                    text="🔕 Mute Today",
                     callback_data=NotifyCb(act="mute", d=d_str).pack(),
                 ),
             ],
@@ -264,7 +323,7 @@ def settings_keyboard(
     sheet_url: str,
 ) -> InlineKeyboardMarkup:
     hr_label = "🔔 Hourly Alerts: ON" if settings.hourly_enabled else "🔕 Hourly Alerts: OFF"
-    win_label = f"🕒 Active Window: {settings.active_start_hour:02d}:00–{settings.active_end_hour:02d}:59"
+    win_label = f"🕒 Active Window: {settings.active_start_hour:02d}:00–{settings.active_end_hour:02d}:00"
     chk_label = f"🌙 Check-In Time: {settings.checkin_hour:02d}:{settings.checkin_minute:02d}"
 
     empty_labels = {
@@ -373,7 +432,11 @@ def news_dashboard_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="🔙 Back to Main Menu",
+                    text="🔄 Refresh",
+                    callback_data=NewsCb(act="dref").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🏠 Back to Main Menu",
                     callback_data=NewsCb(act="home").pack(),
                 ),
             ],
@@ -417,7 +480,7 @@ def news_feed_keyboard(
     rows.append(
         [
             InlineKeyboardButton(
-                text="🔄 Refresh News",
+                text="🔄 Refresh",
                 callback_data=NewsCb(act="ref", cat=category_key, p=1).pack(),
             )
         ]
@@ -429,7 +492,7 @@ def news_feed_keyboard(
                 callback_data=NewsCb(act="menu").pack(),
             ),
             InlineKeyboardButton(
-                text="🏠 Main Menu",
+                text="🏠 Back to Main Menu",
                 callback_data=NewsCb(act="home").pack(),
             ),
         ]

@@ -186,7 +186,8 @@ class WorldNewsTests(unittest.IsolatedAsyncioTestCase):
             "⚽ Sports",
             "🤖 Technology & Artificial Intelligence",
             "🔬 Science & Innovation",
-            "🔙 Back to Main Menu",
+            "🔄 Refresh",
+            "🏠 Back to Main Menu",
         ]
         for label in expected_labels:
             self.assertIn(label, dash_labels)
@@ -560,8 +561,10 @@ class WorldNewsTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await err_client.aclose()
 
-        # 4. Missing API key -> helpful setup guide without crashing
-        no_key_service = NewsService(api_key=None, storage=self.storage)
+        # 4. Missing API key with fallback disabled -> helpful setup guide without crashing
+        no_key_service = NewsService(
+            api_key=None, storage=self.storage, enable_rss_fallback=False
+        )
         missing_feed = await no_key_service.get_category_feed("world", now_utc=self.now_utc)
         self.assertEqual(missing_feed.error_kind, "missing_key")
         rendered_missing, _, _, _ = format_news_feed(
@@ -570,6 +573,54 @@ class WorldNewsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NEWS_API_KEY", rendered_missing)
         dash_text = format_news_dashboard(tz_name="Asia/Tashkent", language="en")
         self.assertIn("Asia/Tashkent", dash_text)
+
+    async def test_keyless_rss_fallback_and_conflict_verification_framing(self) -> None:
+        rss_payload = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+          <channel>
+            <title>International World Feed</title>
+            <item>
+              <title>Regional Envoys Report Unconfirmed Border Ceasefire Claims Amid Talks</title>
+              <link>https://www.theguardian.com/world/2026/dec/17/border-ceasefire-talks</link>
+              <pubDate>Thu, 17 Dec 2026 07:15:00 GMT</pubDate>
+              <description><![CDATA[<p>Diplomatic mediators convened emergency talks in Geneva on Thursday after rival commanders allegedly exchanged artillery fire near the northern crossing.</p><p>Defense ministries issued competing statements that could not be independently verified by international monitors on the ground.</p><p>United Nations officials urged restraint to protect humanitarian supply corridors serving displaced civilians.</p>]]></description>
+            </item>
+            <item>
+              <title>Global Central Banks Signal Coordinated Monetary Stability Measures</title>
+              <link>https://www.bbc.com/news/business-99112233</link>
+              <pubDate>Thu, 17 Dec 2026 06:45:00 GMT</pubDate>
+              <description>Central bank governors from major economies outlined updated inflation and interest rate projections following quarterly policy meetings in Frankfurt. Financial markets across Europe and Asia responded with steady sovereign bond yields and calmer currency trading. Economists noted that the coordinated guidance reduces cross-border refinancing uncertainty heading into next quarter.</description>
+            </item>
+          </channel>
+        </rss>"""
+
+        rss_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    text=rss_payload,
+                    headers={"content-type": "application/rss+xml"},
+                )
+            )
+        )
+        keyless_service = NewsService(
+            api_key="YOUR_NEW_API_KEY_HERE",  # Placeholder normalized to None -> automatic RSS fallback
+            storage=self.storage,
+            http_client=rss_client,
+            enable_rss_fallback=True,
+        )
+        try:
+            self.assertIsNone(keyless_service.api_key)
+            conflict_feed = await keyless_service.get_category_feed(
+                "conflicts", now_utc=self.now_utc
+            )
+            self.assertIsNone(conflict_feed.error_kind)
+            self.assertGreaterEqual(len(conflict_feed.articles), 1)
+            first = conflict_feed.articles[0]
+            self.assertIn("Unconfirmed Border Ceasefire Claims", first.title)
+            self.assertIn("pending independent verification", first.summary)
+        finally:
+            await rss_client.aclose()
 
 
 if __name__ == "__main__":

@@ -94,6 +94,8 @@ async def run_bot(config: Config | None = None) -> None:
                 allowed_id,
                 default_checkin_hour=cfg.checkin_hour,
                 default_checkin_minute=cfg.checkin_minute,
+                default_start_hour=cfg.reminder_start_hour,
+                default_end_hour=cfg.reminder_end_hour,
             )
             logger.info("Pre-registered allowed chat_id=%s for scheduled alerts", allowed_id)
 

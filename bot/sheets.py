@@ -17,10 +17,19 @@ from bot.models import SheetTask
 
 logger = logging.getLogger(__name__)
 
-_DOT_DM_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})$")
-_DOT_DMY_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$")
+_DOT_DM_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.?$")
+_DOT_DMY_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{2,4})\.?$")
+_DASH_DM_RE = re.compile(r"^(\d{1,2})-(\d{1,2})(?:-(\d{2,4}))?$")
 _SLASH_DM_RE = re.compile(r"^(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$")
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+_WEEKDAY_PREFIX_OR_SUFFIX_RE = re.compile(
+    r"(?:^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[,:\s-]+|\s*\((?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\)\s*$)",
+    re.IGNORECASE,
+)
+_DOC_TASK_LINE_RE = re.compile(
+    r"^(?:[-*•▪‣]|\d+[.)])\s*(?:(\[[xX✓✔✅ ]\]|[⬜✅☑✓✔])\s*)?(.+)$"
+)
+_DOC_CHECKBOX_ONLY_RE = re.compile(r"^(\[[xX✓✔✅ ]\]|[⬜✅☑✓✔])\s+(.+)$")
 
 _MONTH_FORMATS = (
     "%d %b %Y",
@@ -63,8 +72,11 @@ def _safe_date(year: int, month: int, day: int) -> date | None:
 
 
 def parse_sheet_date(raw: str, reference_date: date) -> date | None:
-    """Parse common Google Sheet date cell formats relative to reference_date."""
+    """Parse common Google Sheet / Google Docs date formats relative to reference_date."""
     text = raw.strip()
+    if not text:
+        return None
+    text = _WEEKDAY_PREFIX_OR_SUFFIX_RE.sub("", text).strip(" :—–-#*")
     if not text:
         return None
 
@@ -78,6 +90,12 @@ def parse_sheet_date(raw: str, reference_date: date) -> date | None:
     if m := _DOT_DM_RE.match(text):
         day, month = int(m.group(1)), int(m.group(2))
         return _safe_date(_resolve_year(month, reference_date), month, day)
+
+    if m := _DASH_DM_RE.match(text):
+        day, month = int(m.group(1)), int(m.group(2))
+        year_raw = m.group(3)
+        year = _normalize_year(int(year_raw)) if year_raw else _resolve_year(month, reference_date)
+        return _safe_date(year, month, day)
 
     if m := _SLASH_DM_RE.match(text):
         first, second = int(m.group(1)), int(m.group(2))
@@ -149,10 +167,12 @@ def parse_sheet_csv(csv_text: str, reference_date: date) -> list[SheetTask]:
 
     for row_num, row in enumerate(rows[1:], start=2):
         day_cell = row[day_idx].strip() if day_idx < len(row) else ""
-        parsed_date = parse_sheet_date(day_cell, reference_date) if day_cell else last_seen_date
-        if parsed_date is not None:
+        if day_cell:
+            parsed_date = parse_sheet_date(day_cell, reference_date)
             last_seen_date = parsed_date
         else:
+            parsed_date = last_seen_date
+        if parsed_date is None:
             continue
 
         title = row[task_idx].strip() if task_idx < len(row) else ""
@@ -168,6 +188,67 @@ def parse_sheet_csv(csv_text: str, reference_date: date) -> list[SheetTask]:
                 title=title,
                 category=category,
                 sheet_done=parse_bool_cell(done_raw),
+            )
+        )
+
+    return tasks
+
+
+def parse_doc_text(doc_text: str, reference_date: date) -> list[SheetTask]:
+    """Parse a Google Docs plain-text export organized by daily date headings and task lines."""
+    stripped = doc_text.lstrip("\ufeff")
+    if not stripped.strip():
+        return []
+
+    tasks: list[SheetTask] = []
+    current_date: date | None = None
+
+    for line_num, raw_line in enumerate(stripped.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # Check if the line itself is a date heading (e.g. "17.12", "## 17 December 2026", "Thursday, 17.12:")
+        heading_candidate = line.lstrip("#*•- ").rstrip(":")
+        parsed_heading = parse_sheet_date(heading_candidate, reference_date)
+        if parsed_heading is not None:
+            current_date = parsed_heading
+            continue
+
+        # Also support inline "17.12: Read MBA book 10 pages" single-line format
+        if ":" in line:
+            left, right = line.split(":", 1)
+            inline_date = parse_sheet_date(left.lstrip("#*•- ").strip(), reference_date)
+            if inline_date is not None:
+                current_date = inline_date
+                line = right.strip()
+                if not line:
+                    continue
+
+        if current_date is None:
+            continue
+
+        done = False
+        title = line
+        if m := _DOC_TASK_LINE_RE.match(line):
+            marker = (m.group(1) or "").strip().lower()
+            title = m.group(2).strip()
+            done = any(ch in marker for ch in ("x", "✓", "✔", "✅", "☑"))
+        elif m2 := _DOC_CHECKBOX_ONLY_RE.match(line):
+            marker = m2.group(1).strip().lower()
+            title = m2.group(2).strip()
+            done = any(ch in marker for ch in ("x", "✓", "✔", "✅", "☑"))
+
+        if not title:
+            continue
+
+        tasks.append(
+            SheetTask(
+                task_date=current_date,
+                row_number=line_num,
+                title=title,
+                category="",
+                sheet_done=done,
             )
         )
 
@@ -228,8 +309,11 @@ class GoogleSheetClient:
             ):
                 return list(self._cached_tasks)
 
-            csv_text = await self._download_csv_with_retries()
-            tasks = parse_sheet_csv(csv_text, reference_date)
+            raw_text = await self._download_csv_with_retries()
+            if "format=txt" in self.csv_export_url:
+                tasks = parse_doc_text(raw_text, reference_date)
+            else:
+                tasks = parse_sheet_csv(raw_text, reference_date)
             self._cached_tasks = tasks
             self._cached_at = time.monotonic()
             self._cached_ref_date = reference_date

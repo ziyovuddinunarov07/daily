@@ -70,6 +70,8 @@ class AccessAndUserMiddleware(BaseMiddleware):
                 first_name=first_name,
                 default_checkin_hour=self.config.checkin_hour,
                 default_checkin_minute=self.config.checkin_minute,
+                default_start_hour=self.config.reminder_start_hour,
+                default_end_hour=self.config.reminder_end_hour,
             )
             data["user_settings"] = user_settings
 

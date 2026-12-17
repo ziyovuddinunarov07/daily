@@ -83,6 +83,20 @@ async def on_news_callback(
         await callback.answer(f"Page {callback_data.p}")
         return
 
+    if act == "dref":
+        news.reset_refresh_cooldowns(chat_id)
+        text = format_news_dashboard(
+            tz_name=config.timezone_name,
+            language=config.news_language,
+        )
+        await _safe_edit_news_message(
+            callback.message,
+            text,
+            reply_markup=news_dashboard_keyboard(),
+        )
+        await callback.answer("🔄 News feeds ready — select any category!")
+        return
+
     if act == "menu":
         text = format_news_dashboard(
             tz_name=config.timezone_name,

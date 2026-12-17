@@ -15,6 +15,12 @@ services:
         sync: false
       - key: TIMEZONE
         value: Asia/Tashkent
+      - key: TASK_REMINDER_START
+        value: "07:00"
+      - key: TASK_REMINDER_END
+        value: "23:00"
+      - key: TASK_REMINDER_INTERVAL
+        value: "60"
       - key: CHECKIN_TIME
         value: "23:30"
       - key: FORCE_IPV4

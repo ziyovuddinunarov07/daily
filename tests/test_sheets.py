@@ -3,7 +3,7 @@
 import unittest
 from datetime import date
 
-from bot.sheets import parse_bool_cell, parse_sheet_csv, parse_sheet_date
+from bot.sheets import parse_bool_cell, parse_doc_text, parse_sheet_csv, parse_sheet_date
 
 
 class SheetParserTests(unittest.TestCase):
@@ -59,6 +59,38 @@ class SheetParserTests(unittest.TestCase):
 
         self.assertEqual(tasks[3].task_date, date(2026, 12, 16))
         self.assertEqual(tasks[3].title, "finish bot deployment")
+
+    def test_parse_sheet_csv_does_not_leak_previous_date_across_section_headers(self) -> None:
+        csv_data = (
+            "Day,Task / Activity,Category,Done\n"
+            "16.12,Yesterday task,Learning,FALSE\n"
+            "WEEK 3 SECTION HEADER,,,\n"
+            ",Unassigned note under section header,,FALSE\n"
+            "17.12.,Today task with trailing dot,Work,FALSE\n"
+        )
+        tasks = parse_sheet_csv(csv_data, date(2026, 12, 17))
+        today_tasks = [t for t in tasks if t.task_date == date(2026, 12, 17)]
+        yesterday_tasks = [t for t in tasks if t.task_date == date(2026, 12, 16)]
+        self.assertEqual([t.title for t in yesterday_tasks], ["Yesterday task"])
+        self.assertEqual([t.title for t in today_tasks], ["Today task with trailing dot"])
+
+    def test_parse_google_docs_plain_text_headings_and_tasks(self) -> None:
+        doc_text = (
+            "Daily Chores Plan\n\n"
+            "16.12\n"
+            "1. [x] Yesterday finished task\n\n"
+            "Thursday, 17 December 2026\n"
+            "1. [ ] Read MBA book — 10 pages\n"
+            "- Typing lesson — make one-day plan\n"
+            "• ✅ Watch 2 lessons from P9 Premium\n"
+        )
+        tasks = parse_doc_text(doc_text, date(2026, 12, 17))
+        today_tasks = [t for t in tasks if t.task_date == date(2026, 12, 17)]
+        self.assertEqual(len(today_tasks), 3)
+        self.assertEqual(today_tasks[0].title, "Read MBA book — 10 pages")
+        self.assertFalse(today_tasks[0].sheet_done)
+        self.assertEqual(today_tasks[2].title, "Watch 2 lessons from P9 Premium")
+        self.assertTrue(today_tasks[2].sheet_done)
 
 
 if __name__ == "__main__":

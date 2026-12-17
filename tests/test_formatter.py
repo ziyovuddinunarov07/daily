@@ -5,14 +5,18 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from bot.formatter import (
+    ACCOUNTABILITY_SENTENCES,
+    extract_hourly_push_sentence,
     format_checklist,
     format_hourly_briefing,
     format_stats,
+    hourly_progress_squares,
     pick_hourly_push_sentence,
     progress_bar,
+    reset_in_memory_push_history,
     task_action_icon,
 )
-from bot.keyboards import ChoreCb, checklist_keyboard
+from bot.keyboards import ChoreCb, checklist_keyboard, hourly_briefing_keyboard
 from bot.models import ChoreTask, DaySummary
 
 
@@ -91,35 +95,96 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         self.assertIn("Learning", out)
         self.assertIn("Health", out)
 
-    def test_hourly_briefing_removes_greeting_and_datetime_and_uses_push_and_smart_icons(self) -> None:
+    def test_hourly_briefing_redesign_buttons_progress_and_completion(self) -> None:
+        reset_in_memory_push_history()
+        self.assertGreaterEqual(len(ACCOUNTABILITY_SENTENCES), 60)
+
         d = date(2026, 12, 17)
         tasks = [
-            ChoreTask(1, 1001, d, 2, "read MBA book 10 page", "", False, False),
-            ChoreTask(2, 1001, d, 3, "typing lesson make one day plan", "", False, False),
-            ChoreTask(3, 1001, d, 4, "watch 2 lesson from P9 premium", "", False, False),
-            ChoreTask(4, 1001, d, 5, "listen money book", "", False, False),
+            ChoreTask(1, 1001, d, 2, "Read MBA book — 10 pages", "", True, False),
+            ChoreTask(2, 1001, d, 3, "Typing lesson — make a one-day plan", "", True, False),
+            ChoreTask(3, 1001, d, 4, "Watch 2 lessons from P9 Premium", "", False, False),
+            ChoreTask(4, 1001, d, 5, "Listen to money book", "", False, False),
+            ChoreTask(5, 1001, d, 6, "Make strategic plans", "", False, False),
+            ChoreTask(6, 1001, d, 7, "Meet with microeconomics teacher", "", False, False),
+            ChoreTask(7, 1001, d, 8, "Independent statistics assignment", "", False, False),
         ]
-        summary = DaySummary(d, total=4, completed=0, pending=4, tasks=tasks)
+        summary = DaySummary(d, total=7, completed=2, pending=5, tasks=tasks)
         now = datetime(2026, 12, 17, 8, 0, tzinfo=ZoneInfo("Asia/Tashkent"))
         text = format_hourly_briefing(summary, now)
 
-        # Old greeting & time/date lines must be gone
+        # Old greeting & manually printed time/date must be completely absent
         self.assertNotIn("Good Morning", text)
         self.assertNotIn("Hourly Focus", text)
         self.assertNotIn("08:00", text)
         self.assertNotIn("17 December 2026", text)
+        self.assertNotIn("17.12", text)
 
-        # Smart icons for each chore activity
+        # New visual structure & progress indicators
+        self.assertIn("━━━━━━━━━━━━━━━━━━━━", text)
+        self.assertIn("📊 <b>DAILY PROGRESS</b>", text)
+        self.assertEqual(hourly_progress_squares(2, 7), "🟩🟩🟩⬜️⬜️⬜️⬜️⬜️⬜️⬜️")
+        self.assertIn("🟩🟩🟩⬜️⬜️⬜️⬜️⬜️⬜️⬜️", text)
+        self.assertIn("<b>29% COMPLETED (2/7)</b>", text)
+        self.assertIn("🎯 <b>YOUR TASKS — 5 REMAINING</b>", text)
+        self.assertIn("1. ✅ Read MBA book — 10 pages", text)
+        self.assertIn("2. ✅ Typing lesson — make a one-day plan", text)
+        self.assertIn("3. ⬜️ <b>Watch 2 lessons from P9 Premium</b>", text)
+        self.assertIn("💪 <b>Complete your tasks. No excuses.</b>", text)
+
+        # Empty-day hourly notification also must NOT contain date/time
+        empty_summary = DaySummary(d, total=0, completed=0, pending=0, tasks=[])
+        empty_text = format_hourly_briefing(empty_summary, now)
+        self.assertNotIn("17.12", empty_text)
+        self.assertNotIn("08:00", empty_text)
+        self.assertIn("No chores have been added for today yet", empty_text)
+
+        # 100% completion special banner
+        all_done_tasks = [
+            ChoreTask(t.id, t.chat_id, d, t.sheet_row, t.title, t.category, True, True)
+            for t in tasks
+        ]
+        done_summary = DaySummary(d, total=7, completed=7, pending=0, tasks=all_done_tasks)
+        done_text = format_hourly_briefing(done_summary, now)
+        self.assertIn("🏆 <b>ALL TASKS COMPLETED!</b>", done_text)
+        self.assertIn("🔥 <b>Excellent work! You kept your promises to yourself.</b>", done_text)
+        self.assertIn("<b>100% COMPLETED (7/7)</b>", done_text)
+
+        # Required 4 action buttons on hourly notification
+        doc_url = "https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit?usp=sharing"
+        kb = hourly_briefing_keyboard(d, has_tasks=True, sheet_url=doc_url)
+        labels = [btn.text for row in kb.inline_keyboard for btn in row]
+        self.assertEqual(
+            labels,
+            ["✅ Tick / Check Off", "🔄 Refresh", "🔕 Snooze 2h", "📄 Open Google Docs"],
+        )
+        open_btn = kb.inline_keyboard[1][1]
+        self.assertEqual(open_btn.url, doc_url)
+
+        # Expanded task picker keyboard stays under 64 bytes per callback
+        picker_kb = hourly_briefing_keyboard(
+            d, has_tasks=True, sheet_url=doc_url, summary=summary, picking=True
+        )
+        for row in picker_kb.inline_keyboard:
+            for btn in row:
+                if btn.callback_data:
+                    self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+        # Smart activity icons helper still works
         self.assertEqual(task_action_icon("read MBA book 10 page"), "📖")
         self.assertEqual(task_action_icon("typing lesson make one day plan"), "⌨️")
-        self.assertEqual(task_action_icon("watch 2 lesson from P9 premium"), "🎬")
-        self.assertEqual(task_action_icon("listen money book"), "🎧")
-        self.assertIn("1. 📖 <b>read MBA book 10 page</b>", text)
-        self.assertIn("2. ⌨️ <b>typing lesson make one day plan</b>", text)
 
-        # Consecutive hourly push sentences do not repeat back-to-back
-        seen = [pick_hourly_push_sentence() for _ in range(8)]
-        self.assertEqual(len(set(seen)), 8)
+        # 17 hourly notifications in a single day (07:00..23:00) never repeat a sentence
+        seen_day1 = [
+            pick_hourly_push_sentence(chat_id=1001, task_date=d) for _ in range(17)
+        ]
+        self.assertEqual(len(set(seen_day1)), 17)
+
+        # Plain-text sentence extractor preserves header across in-place task toggles
+        plain_rendered = text.replace("<b>", "").replace("</b>", "")
+        extracted = extract_hourly_push_sentence(plain_rendered)
+        self.assertIsNotNone(extracted)
+        self.assertIn(extracted, text)
 
 
 if __name__ == "__main__":
