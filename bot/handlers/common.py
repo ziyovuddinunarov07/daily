@@ -121,7 +121,7 @@ async def cmd_start(
         if user
         else f"{config.checkin_hour:02d}:{config.checkin_minute:02d}"
     )
-    two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
+    two_way_on = bool(getattr(sheets, "has_writeback", False) or config.has_two_way_config)
 
     text = format_welcome(
         first_name=message.from_user.first_name if message.from_user else "",
@@ -166,7 +166,7 @@ async def cmd_sync(
 ) -> None:
     today = datetime.now(config.tz).date()
     ok, err = await sync_user_recent_history(
-        sheets, storage, message.chat.id, today, days=31, force=True
+        sheets, storage, message.chat.id, today, days=31, force=True, authoritative=True
     )
     summary = storage.get_day_summary(message.chat.id, today)
     if ok:
@@ -229,9 +229,14 @@ async def cmd_connect(
     clear_pending_add(message.chat.id)
     parts = (message.text or "").strip().split()
     if len(parts) < 2:
-        two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
+        two_way_on = bool(getattr(sheets, "has_writeback", False) or config.has_two_way_config)
+        sa_email = getattr(sheets, "service_account_email", None)
         await message.answer(
-            format_sheet_connect_guide(config.sheet_edit_url, is_connected=two_way_on),
+            format_sheet_connect_guide(
+                config.sheet_edit_url,
+                is_connected=two_way_on,
+                service_account_email=sa_email,
+            ),
             disable_web_page_preview=True,
         )
         return

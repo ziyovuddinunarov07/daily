@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -159,6 +161,83 @@ def _parse_bounded_int(
     return value
 
 
+def _parse_service_account_blob(raw: str, *, base_dir: Path) -> dict[str, str]:
+    """Parse a Google Service Account JSON string, base64-encoded JSON, or file path."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("Service account configuration cannot be empty.")
+
+    data: object = None
+    if cleaned.startswith("{"):
+        try:
+            data = json.loads(cleaned, strict=False)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid GOOGLE_SERVICE_ACCOUNT_JSON: {exc}") from exc
+    else:
+        candidate_path = Path(cleaned)
+        if not candidate_path.is_absolute():
+            candidate_path = base_dir / candidate_path
+        if len(cleaned) < 260 and candidate_path.is_file():
+            try:
+                data = json.loads(candidate_path.read_text(encoding="utf-8"), strict=False)
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Failed to read service account JSON file: {exc}") from exc
+        else:
+            try:
+                padded = cleaned + ("=" * (-len(cleaned) % 4))
+                decoded = base64.b64decode(padded, validate=False).decode("utf-8")
+                data = json.loads(decoded, strict=False)
+            except Exception as exc:
+                raise ValueError(
+                    "GOOGLE_SERVICE_ACCOUNT_JSON must be valid JSON, base64-encoded JSON, or a valid file path."
+                ) from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("Google Service Account credentials must be a JSON object.")
+
+    client_email = str(data.get("client_email") or "").strip()
+    private_key = str(data.get("private_key") or "").replace("\\n", "\n").strip()
+    token_uri = str(data.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+
+    if not client_email or not private_key:
+        raise ValueError(
+            "Google Service Account JSON must include 'client_email' and 'private_key'."
+        )
+
+    return {
+        "client_email": client_email,
+        "private_key": private_key,
+        "token_uri": token_uri or "https://oauth2.googleapis.com/token",
+    }
+
+
+def load_service_account_from_env(base_dir: Path = BASE_DIR) -> dict[str, str] | None:
+    """Load optional Google Service Account credentials from environment variables."""
+    inline_json = (
+        os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+        or os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
+        or os.getenv("GOOGLE_SERVICE_ACCOUNT_BASE64", "").strip()
+    )
+    if inline_json:
+        return _parse_service_account_blob(inline_json, base_dir=base_dir)
+
+    file_var = (
+        os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
+        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    )
+    if file_var:
+        target = Path(file_var)
+        if not target.is_absolute():
+            target = base_dir / target
+        if not target.is_file():
+            raise ValueError(f"Google Service Account file not found: {target}")
+        return _parse_service_account_blob(
+            target.read_text(encoding="utf-8"), base_dir=base_dir
+        )
+
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     """Immutable runtime configuration."""
@@ -178,6 +257,7 @@ class Config:
     apps_script_url: str | None
     apps_script_secret: str | None
     log_level: str
+    service_account_info: dict[str, str] | None = None
     health_host: str = "0.0.0.0"
     health_port: int | None = None
     news_api_key: str | None = None
@@ -193,6 +273,10 @@ class Config:
     reminder_interval_minutes: int = 60
 
     @property
+    def has_two_way_config(self) -> bool:
+        return bool(self.service_account_info or self.apps_script_url)
+
+    @property
     def csv_export_url(self) -> str:
         if self.doc_kind == "document":
             return f"https://docs.google.com/document/d/{self.sheet_id}/export?format=txt"
@@ -204,9 +288,13 @@ class Config:
     @property
     def sheet_edit_url(self) -> str:
         if self.sheet_url.startswith(("https://", "http://")):
+            if self.sheet_gid and "gid=" not in self.sheet_url and self.doc_kind == "spreadsheet":
+                return f"{self.sheet_url}#gid={self.sheet_gid}"
             return self.sheet_url
         if self.doc_kind == "document":
             return f"https://docs.google.com/document/d/{self.sheet_id}/edit"
+        if self.sheet_gid:
+            return f"https://docs.google.com/spreadsheets/d/{self.sheet_id}/edit#gid={self.sheet_gid}"
         return f"https://docs.google.com/spreadsheets/d/{self.sheet_id}/edit"
 
 
@@ -222,10 +310,14 @@ def load_config(env_path: Path | None = None) -> Config:
 
     sheet_url = (
         os.getenv("GOOGLE_SHEET_URL", "").strip()
+        or os.getenv("GOOGLE_SHEET_ID", "").strip()
         or os.getenv("GOOGLE_DOCS_URL", "").strip()
     )
     sheet_gid_env = os.getenv("GOOGLE_SHEET_GID", "").strip()
     sheet_id, sheet_gid, doc_kind = extract_document_source(sheet_url, sheet_gid_env)
+    service_account_info = load_service_account_from_env(
+        target_env.parent if env_path is not None else BASE_DIR
+    )
 
     timezone_name = os.getenv("TIMEZONE", "Asia/Tashkent").strip() or "Asia/Tashkent"
     tz = ZoneInfo(timezone_name)
@@ -315,6 +407,7 @@ def load_config(env_path: Path | None = None) -> Config:
         apps_script_url=apps_script_url,
         apps_script_secret=apps_script_secret,
         log_level=log_level,
+        service_account_info=service_account_info,
         health_host=health_host,
         health_port=health_port,
         news_api_key=news_api_key,

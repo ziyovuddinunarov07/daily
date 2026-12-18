@@ -244,6 +244,10 @@ def format_date_short(d: date) -> str:
     return f"{d.day}.{d.month:02d}"
 
 
+def format_date_ddmm(d: date) -> str:
+    return f"{d.day:02d}.{d.month:02d}"
+
+
 def _format_task_line(idx: int, task: ChoreTask, *, strike_done: bool = True) -> str:
     icon = ICON_DONE if task.done else ICON_PENDING
     safe_title = html.escape(task.title)
@@ -447,29 +451,52 @@ def format_checklist(
     return "\n".join(lines)
 
 
-def format_add_chore_prompt(target_date: date, today: date) -> str:
-    delta = (target_date - today).days
-    if delta == 0:
-        day_label = f"Today ({format_date_short(target_date)})"
-    elif delta == 1:
-        day_label = f"Tomorrow ({format_date_short(target_date)})"
-    else:
-        day_label = f"{target_date.strftime('%a')}, {format_date_short(target_date)}"
+def format_add_date_picker_prompt(
+    today: date,
+    month_start: date | None = None,
+) -> str:
+    if month_start is not None and (month_start.year, month_start.month) != (
+        today.year,
+        today.month,
+    ):
+        return (
+            f"➕ <b>Add Chore — {month_start.strftime('%B %Y')}</b>\n\n"
+            f"Select a day to add a chore:"
+        )
+    return "➕ <b>Add Chore</b>\n\nSelect a day to add a chore:"
 
+
+def format_add_chore_prompt(target_date: date, today: date | None = None) -> str:
+    del today
     return (
-        f"➕ <b>Add Chore — {day_label}</b>\n\n"
+        f"➕ <b>Add Chore — {format_date_ddmm(target_date)}</b>\n\n"
         f"Type chore below <i>(send multiple lines to add several)</i>:"
     )
 
 
-def format_sheet_connect_guide(sheet_url: str, *, is_connected: bool) -> str:
+def format_sheet_connect_guide(
+    sheet_url: str,
+    *,
+    is_connected: bool,
+    service_account_email: str | None = None,
+) -> str:
     badge = "🟢 Active" if is_connected else "🟡 Not linked yet"
+    if service_account_email:
+        return (
+            f"🔗 <b>2-Way Google Sheet Sync</b> ({badge})\n\n"
+            f"• <b>Mode:</b> Google Sheets API v4 (Service Account)\n"
+            f"• <b>Service Account:</b> <code>{html.escape(service_account_email)}</code>\n"
+            f"• Ensure this email has <b>Editor</b> access on your "
+            f"<a href=\"{html.escape(sheet_url)}\">Google Sheet</a>."
+        )
     return (
         f"🔗 <b>2-Way Google Sheet Sync</b> ({badge})\n\n"
-        f"1. Open your <a href=\"{html.escape(sheet_url)}\">Google Sheet</a> → <b>Extensions → Apps Script</b>\n"
-        f"2. Paste <code>apps_script/Code.gs</code> and press <b>Save</b>\n"
-        f"3. <b>Deploy → New deployment → Web app</b> (<i>Execute as: Me</i>, <i>Who has access: Anyone</i>)\n"
-        f"4. Send the <code>https://script.google.com/macros/s/.../exec</code> URL here in chat."
+        f"<b>Option A — Google Service Account (Recommended on Render):</b>\n"
+        f"1. Set <code>GOOGLE_SERVICE_ACCOUNT_JSON</code> (and <code>GOOGLE_SHEET_GID=1001</code>) in environment variables.\n"
+        f"2. Share your <a href=\"{html.escape(sheet_url)}\">Google Sheet</a> with the service account email as <b>Editor</b>.\n\n"
+        f"<b>Option B — Google Apps Script Web App:</b>\n"
+        f"1. Open <b>Extensions → Apps Script</b>, paste <code>apps_script/Code.gs</code>, and deploy as Web App (<i>Anyone</i>).\n"
+        f"2. Send the <code>https://script.google.com/macros/s/.../exec</code> URL here in chat."
     )
 
 
@@ -546,7 +573,7 @@ def format_settings(
     else:
         snooze_str = "🔔 Not snoozed"
 
-    two_way_str = "🟢 Active (Apps Script)" if two_way_enabled else "🟡 Read-only (ticks saved in bot DB)"
+    two_way_str = "🟢 Active (2-Way Google Sheets)" if two_way_enabled else "🟡 Read-only (configure Service Account or Apps Script)"
 
     return (
         "⚙️ <b>Bot Settings &amp; Preferences</b>\n\n"

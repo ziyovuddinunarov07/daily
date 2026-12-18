@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 from datetime import date, datetime, timedelta
 
 from aiogram.filters.callback_data import CallbackData
@@ -26,10 +27,10 @@ BTN_SETTINGS = "⚙️ Settings"
 class ChoreCb(CallbackData, prefix="c"):
     """Task-level and checklist-level callback actions."""
 
-    act: str  # "tog" | "all" | "none" | "sync" | "open" | "save" | "edit" | "day"
+    act: str  # "tog" | "all" | "none" | "sync" | "open" | "save" | "edit" | "day" | "add" | "add_d" | "add_m" | "add_cal" | "add_x"
     tid: int = 0
     d: str = ""  # YYYYMMDD compact date
-    v: str = "t"  # "t"=today, "c"=checkin, "h"=hourly
+    v: str = "t"  # "t"=today, "c"=checkin, "h"=hourly, "hp"=hourly-picker
 
 
 class NotifyCb(CallbackData, prefix="n"):
@@ -80,34 +81,140 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-def add_chore_keyboard(target_date: date, today: date) -> InlineKeyboardMarkup:
-    tomorrow = today + timedelta(days=1)
-    today_str = _compact_date(today)
-    tom_str = _compact_date(tomorrow)
+def add_chore_date_picker_keyboard(
+    today: date,
+    *,
+    selected_date: date | None = None,
+    month_start: date | None = None,
+    view: str = "t",
+    columns: int = 4,
+) -> InlineKeyboardMarkup:
+    """Build a calendar grid showing all remaining days of the month (today..month_end), or full future month."""
+    if month_start is None or (month_start.year, month_start.month) <= (
+        today.year,
+        today.month,
+    ):
+        active_month = date(today.year, today.month, 1)
+    else:
+        active_month = date(month_start.year, month_start.month, 1)
 
-    today_mark = f"{ICON_DONE} " if target_date == today else "📅 "
-    tom_mark = f"{ICON_DONE} " if target_date == tomorrow else "⏭ "
+    is_current_month = (active_month.year, active_month.month) == (
+        today.year,
+        today.month,
+    )
+    first_day_num = today.day if is_current_month else 1
+    last_day_num = calendar.monthrange(active_month.year, active_month.month)[1]
 
-    date_row = [
-        InlineKeyboardButton(
-            text=f"{today_mark}Today ({today.day}.{today.month:02d})",
-            callback_data=ChoreCb(act="add_d", d=today_str).pack(),
-        ),
-        InlineKeyboardButton(
-            text=f"{tom_mark}Tomorrow ({tomorrow.day}.{tomorrow.month:02d})",
-            callback_data=ChoreCb(act="add_d", d=tom_str).pack(),
-        ),
+    day_buttons: list[InlineKeyboardButton] = []
+    for day_num in range(first_day_num, last_day_num + 1):
+        d = date(active_month.year, active_month.month, day_num)
+        ddmm = f"{d.day:02d}.{d.month:02d}"
+        if selected_date is not None and d == selected_date:
+            label = f"✅ {ddmm}"
+        elif d == today:
+            label = f"{ICON_DONE} {ddmm}"
+        else:
+            label = ddmm
+        day_buttons.append(
+            InlineKeyboardButton(
+                text=label,
+                callback_data=ChoreCb(act="add_d", d=_compact_date(d), v=view).pack(),
+            )
+        )
+
+    col_count = max(1, min(5, columns))
+    rows: list[list[InlineKeyboardButton]] = [
+        day_buttons[idx : idx + col_count]
+        for idx in range(0, len(day_buttons), col_count)
     ]
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            date_row,
+
+    next_month = (
+        date(active_month.year + 1, 1, 1)
+        if active_month.month == 12
+        else date(active_month.year, active_month.month + 1, 1)
+    )
+    cancel_ref = _compact_date(selected_date or today)
+
+    if is_current_month:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="✖️ Cancel",
-                    callback_data=ChoreCb(act="add_x", d=_compact_date(target_date)).pack(),
+                    text="Next Month ▶",
+                    callback_data=ChoreCb(
+                        act="add_m", d=_compact_date(next_month), v=view
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="❌ Cancel",
+                    callback_data=ChoreCb(act="add_x", d=cancel_ref, v=view).pack(),
+                ),
+            ]
+        )
+    else:
+        prev_month = (
+            date(active_month.year - 1, 12, 1)
+            if active_month.month == 1
+            else date(active_month.year, active_month.month - 1, 1)
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="◀ Prev Month",
+                    callback_data=ChoreCb(
+                        act="add_m", d=_compact_date(prev_month), v=view
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Next Month ▶",
+                    callback_data=ChoreCb(
+                        act="add_m", d=_compact_date(next_month), v=view
+                    ).pack(),
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="❌ Cancel",
+                    callback_data=ChoreCb(act="add_x", d=cancel_ref, v=view).pack(),
                 )
-            ],
+            ]
+        )
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def add_chore_input_keyboard(
+    target_date: date,
+    *,
+    view: str = "t",
+) -> InlineKeyboardMarkup:
+    """Build controls shown while waiting for the user to type chore lines for target_date."""
+    d_str = _compact_date(target_date)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="◀ Change Date",
+                    callback_data=ChoreCb(act="add_cal", d=d_str, v=view).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="❌ Cancel",
+                    callback_data=ChoreCb(act="add_x", d=d_str, v=view).pack(),
+                ),
+            ]
         ]
+    )
+
+
+def add_chore_keyboard(target_date: date, today: date) -> InlineKeyboardMarkup:
+    """Backward-compatible helper returning the remaining-month date picker grid."""
+    selected = target_date if target_date != today else None
+    month_start = date(target_date.year, target_date.month, 1)
+    return add_chore_date_picker_keyboard(
+        today,
+        selected_date=selected,
+        month_start=month_start,
     )
 
 

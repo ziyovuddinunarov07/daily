@@ -257,8 +257,10 @@ class Storage:
         chat_id: int,
         task_date: date,
         sheet_tasks: list[SheetTask],
+        *,
+        authoritative_sheet: bool = False,
     ) -> list[ChoreTask]:
-        """Reconcile Google Sheet tasks for a date without losing Telegram ticks."""
+        """Reconcile Google Sheet tasks for a date by exact row number."""
         date_str = task_date.isoformat()
         day_sheet_tasks = [t for t in sheet_tasks if t.task_date == task_date]
         now = self._now_iso()
@@ -344,10 +346,12 @@ class Storage:
                         ),
                     )
                 else:
-                    # Preserve Telegram ticks unless Google Sheet checkbox changed
-                    new_done = match.done
-                    if st.sheet_done != match.sheet_done:
+                    if authoritative_sheet:
                         new_done = st.sheet_done
+                    else:
+                        new_done = match.done
+                        if st.sheet_done != match.sheet_done:
+                            new_done = st.sheet_done
                     self._conn.execute(
                         """
                         UPDATE tasks
@@ -469,6 +473,71 @@ class Storage:
         created = self.get_task(chat_id, task_id)
         assert created is not None
         return created
+
+    def set_task_done_synced(
+        self,
+        chat_id: int,
+        task_id: int,
+        *,
+        done: bool,
+        sheet_row: int | None = None,
+    ) -> ChoreTask | None:
+        """Atomically persist confirmed done + sheet_done (and sheet_row) after Google Sheets write succeeds."""
+        now = self._now_iso()
+        with self._conn:
+            if sheet_row is not None and sheet_row > 0:
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET done = ?, sheet_done = ?, sheet_row = ?, updated_at = ?
+                    WHERE id = ? AND chat_id = ? AND is_active = 1
+                    """,
+                    (int(done), int(done), sheet_row, now, task_id, chat_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET done = ?, sheet_done = ?, updated_at = ?
+                    WHERE id = ? AND chat_id = ? AND is_active = 1
+                    """,
+                    (int(done), int(done), now, task_id, chat_id),
+                )
+        return self.get_task(chat_id, task_id)
+
+    def set_tasks_done_synced(
+        self,
+        chat_id: int,
+        task_ids: list[int],
+        *,
+        done: bool,
+        row_updates: dict[int, int] | None = None,
+    ) -> None:
+        """Atomically persist confirmed batch done + sheet_done states after batch Sheets write succeeds."""
+        if not task_ids:
+            return
+        now = self._now_iso()
+        with self._conn:
+            for tid in task_ids:
+                new_row = (row_updates or {}).get(tid)
+                if new_row is not None and new_row > 0:
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                        SET done = ?, sheet_done = ?, sheet_row = ?, updated_at = ?
+                        WHERE id = ? AND chat_id = ? AND is_active = 1
+                        """,
+                        (int(done), int(done), new_row, now, tid, chat_id),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                        SET done = ?, sheet_done = ?, updated_at = ?
+                        WHERE id = ? AND chat_id = ? AND is_active = 1
+                        """,
+                        (int(done), int(done), now, tid, chat_id),
+                    )
 
     def mark_task_sheet_synced(
         self,

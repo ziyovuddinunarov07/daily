@@ -109,6 +109,7 @@ async def run_bot(config: Config | None = None) -> None:
         apps_script_secret=saved_script_secret,
         sheet_id=cfg.sheet_id,
         sheet_gid=cfg.sheet_gid,
+        service_account_info=cfg.service_account_info,
     )
     news_service = NewsService(
         api_key=cfg.news_api_key,

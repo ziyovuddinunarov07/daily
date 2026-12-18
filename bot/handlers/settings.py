@@ -57,7 +57,7 @@ async def cmd_settings(
     now = datetime.now(config.tz)
     two_way_on = bool(
         (sheets is not None and getattr(sheets, "has_writeback", False))
-        or config.apps_script_url
+        or config.has_two_way_config
     )
     text = format_settings(
         user,
@@ -97,9 +97,14 @@ async def on_settings_callback(
     toast = ""
 
     if act == "link":
-        two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
+        two_way_on = bool(getattr(sheets, "has_writeback", False) or config.has_two_way_config)
+        sa_email = getattr(sheets, "service_account_email", None)
         await callback.message.answer(
-            format_sheet_connect_guide(config.sheet_edit_url, is_connected=two_way_on),
+            format_sheet_connect_guide(
+                config.sheet_edit_url,
+                is_connected=two_way_on,
+                service_account_email=sa_email,
+            ),
             disable_web_page_preview=True,
         )
         await callback.answer()
@@ -149,7 +154,7 @@ async def on_settings_callback(
             else f"🔄 Synced ({len(sync_res.tasks)} tasks today)"
         )
 
-    two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
+    two_way_on = bool(getattr(sheets, "has_writeback", False) or config.has_two_way_config)
     text = format_settings(
         user,
         tz_name=config.timezone_name,

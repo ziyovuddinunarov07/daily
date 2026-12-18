@@ -111,6 +111,41 @@ class ConfigTests(unittest.TestCase):
                 os.environ["PORT"] = "70000"
                 with self.assertRaises(ValueError):
                     load_config(env_file)
+                os.environ.pop("PORT", None)
+
+                # GOOGLE_SHEET_GID and GOOGLE_SERVICE_ACCOUNT_JSON (raw & base64) load cleanly
+                import base64
+                import json
+
+                sa_payload = json.dumps(
+                    {
+                        "type": "service_account",
+                        "client_email": "bot@test.iam.gserviceaccount.com",
+                        "private_key": "-----BEGIN PRIVATE KEY-----\\nMIIB...\\n-----END PRIVATE KEY-----\\n",
+                    }
+                )
+                os.environ["GOOGLE_SHEET_GID"] = "1001"
+                os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"] = sa_payload
+                cfg_sa = load_config(env_file)
+                self.assertEqual(cfg_sa.sheet_gid, "1001")
+                self.assertIsNotNone(cfg_sa.service_account_info)
+                assert cfg_sa.service_account_info is not None
+                self.assertEqual(
+                    cfg_sa.service_account_info["client_email"],
+                    "bot@test.iam.gserviceaccount.com",
+                )
+                self.assertIn("\n", cfg_sa.service_account_info["private_key"])
+
+                b64_sa = base64.b64encode(sa_payload.encode("utf-8")).decode("ascii")
+                os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"] = b64_sa
+                cfg_b64 = load_config(env_file)
+                assert cfg_b64.service_account_info is not None
+                self.assertEqual(
+                    cfg_b64.service_account_info["client_email"],
+                    "bot@test.iam.gserviceaccount.com",
+                )
+                os.environ.pop("GOOGLE_SHEET_GID", None)
+                os.environ.pop("GOOGLE_SERVICE_ACCOUNT_JSON", None)
             finally:
                 for k, v in old_keys.items():
                     if v is not None:

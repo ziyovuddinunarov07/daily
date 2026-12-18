@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import date, datetime
 import html
 import logging
-from datetime import date, datetime
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -17,8 +18,9 @@ from bot.formatter import (
     ICON_PENDING,
     extract_hourly_push_sentence,
     format_add_chore_prompt,
+    format_add_date_picker_prompt,
     format_checklist,
-    format_date_short,
+    format_date_ddmm,
     format_hourly_briefing,
     format_stats,
     pick_hourly_push_sentence,
@@ -32,19 +34,20 @@ from bot.keyboards import (
     BTN_TODAY,
     ChoreCb,
     NotifyCb,
-    add_chore_keyboard,
+    add_chore_date_picker_keyboard,
+    add_chore_input_keyboard,
     checklist_keyboard,
     hourly_briefing_keyboard,
     parse_compact_date,
 )
 from bot.models import DaySummary
 from bot.services import (
-    add_chores_and_sync_back,
+    add_chores_to_sheet,
     parse_chore_input_lines,
-    set_all_done_and_sync_back,
+    set_all_done_in_sheet,
     sync_user_day,
     sync_user_recent_history,
-    toggle_task_and_sync_back,
+    toggle_task_in_sheet,
 )
 from bot.sheets import GoogleSheetClient, parse_sheet_date
 from bot.storage import Storage
@@ -55,29 +58,93 @@ router = Router(name="chores")
 _MENU_BUTTON_TEXTS = frozenset(
     {BTN_TODAY, BTN_ADD, BTN_CHECKIN, BTN_NEWS, BTN_STATS, BTN_SETTINGS}
 )
-_pending_add_dates: dict[int, date] = {}
+
+
+@dataclass(slots=True)
+class _PendingAddSession:
+    selected_date: date | None
+    awaiting_text: bool = False
+    view: str = "t"
+    prompt_message: Message | None = None
+
+
+@dataclass(slots=True)
+class _ViewedDayState:
+    viewed_date: date
+    message: Message | None = None
+    view: str = "t"
+
+
+_pending_add_sessions: dict[int, _PendingAddSession] = {}
+_last_viewed_days: dict[int, _ViewedDayState] = {}
 
 
 def clear_pending_add(chat_id: int) -> None:
-    """Cancel any in-progress Add Chore prompt for chat_id."""
-    _pending_add_dates.pop(chat_id, None)
+    """Cancel any in-progress Add Chore session for chat_id."""
+    _pending_add_sessions.pop(chat_id, None)
 
 
-def set_pending_add(chat_id: int, target_date: date) -> None:
-    """Put chat_id into 1-step Add Chore input mode for target_date."""
-    _pending_add_dates[chat_id] = target_date
+def set_pending_add(
+    chat_id: int,
+    target_date: date | None,
+    *,
+    awaiting_text: bool = True,
+    view: str = "t",
+    prompt_message: Message | None = None,
+) -> None:
+    """Update Add Chore session state for chat_id."""
+    prev = _pending_add_sessions.get(chat_id)
+    _pending_add_sessions[chat_id] = _PendingAddSession(
+        selected_date=target_date,
+        awaiting_text=awaiting_text,
+        view=view,
+        prompt_message=prompt_message or (prev.prompt_message if prev else None),
+    )
 
 
 def get_pending_add(chat_id: int) -> date | None:
-    """Return active target_date if chat_id is currently adding a chore."""
-    return _pending_add_dates.get(chat_id)
+    """Return active selected_date if chat_id has an in-progress Add Chore session."""
+    session = _pending_add_sessions.get(chat_id)
+    if session is None:
+        return None
+    return session.selected_date
+
+
+def has_pending_add_session(chat_id: int) -> bool:
+    """Return True if chat_id is either picking a date or typing chores to add."""
+    return chat_id in _pending_add_sessions
+
+
+def record_viewed_day(
+    chat_id: int,
+    viewed_date: date,
+    *,
+    message: Message | None = None,
+    view: str = "t",
+) -> None:
+    """Track the user's currently viewed chore list date so adding chores can refresh it when matching."""
+    _last_viewed_days[chat_id] = _ViewedDayState(
+        viewed_date=viewed_date,
+        message=message,
+        view=view,
+    )
+
+
+def _format_sync_alert(err: str) -> str:
+    """Format a concise (<200 char) callback error alert for Telegram show_alert=True."""
+    cleaned = " ".join(err.split()).strip() or "Could not reach Google Sheets."
+    prefix = "⚠️ Sync failed: "
+    budget = 195 - len(prefix)
+    if len(cleaned) > budget:
+        cleaned = cleaned[: budget - 1].rstrip() + "…"
+    return f"{prefix}{cleaned}"
 
 
 async def _safe_edit_message(
     message: Message,
     text: str,
     *,
-    reply_markup: object,
+    reply_markup: object = None,
 ) -> bool:
     try:
         await message.edit_text(
@@ -102,6 +169,53 @@ def _build_summary(task_date: date, tasks: list) -> DaySummary:
         pending=total - completed,
         tasks=tasks,
     )
+
+
+def _render_day_card(
+    summary: DaySummary,
+    *,
+    view: str,
+    config: Config,
+    storage: Storage,
+    chat_id: int,
+    now: datetime,
+    from_cache: bool = False,
+    existing_message_text: str | None = None,
+) -> tuple[str, object]:
+    if view in {"h", "hp"}:
+        is_picking = view == "hp" and summary.total > 0
+        preserved_sentence = extract_hourly_push_sentence(existing_message_text)
+        text = format_hourly_briefing(
+            summary,
+            now,
+            from_cache=from_cache,
+            push_sentence=preserved_sentence,
+            chat_id=chat_id,
+            storage=storage,
+        )
+        markup = hourly_briefing_keyboard(
+            summary.task_date,
+            has_tasks=summary.total > 0,
+            sheet_url=config.sheet_edit_url,
+            summary=summary,
+            picking=is_picking,
+        )
+        return text, markup
+
+    is_checkin = view == "c"
+    text = format_checklist(
+        summary,
+        is_checkin=is_checkin,
+        confirmed=False,
+        from_cache=from_cache,
+    )
+    markup = checklist_keyboard(
+        summary,
+        view="c" if is_checkin else "t",
+        sheet_url=config.sheet_edit_url,
+        confirmed=False,
+    )
+    return text, markup
 
 
 async def _send_day_view(
@@ -129,7 +243,8 @@ async def _send_day_view(
         sheet_url=config.sheet_edit_url,
         confirmed=False,
     )
-    await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    sent = await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    record_viewed_day(chat_id, target_date, message=sent or message, view=view)
 
 
 async def _handle_added_chores_reply(
@@ -141,36 +256,82 @@ async def _handle_added_chores_reply(
     config: Config,
     storage: Storage,
     sheets: GoogleSheetClient,
-) -> None:
+    prompt_message: Message | None = None,
+) -> bool:
+    """Parse submitted chore lines, write them into Google Sheets, confirm, and refresh viewed day if matching."""
     items = parse_chore_input_lines(raw_input)
     if not items:
-        await message.answer("🔸 Please type at least one chore title.")
-        return
+        await message.answer("🔸 Please type at least one non-empty chore line (or tap ❌ Cancel).")
+        return False
 
-    # Sync existing rows for that day first so row indices are current
-    await sync_user_day(sheets, storage, chat_id, target_date, force=False)
-    created, synced_to_sheet = await add_chores_and_sync_back(
+    created, err = await add_chores_to_sheet(
         sheets, storage, chat_id, target_date, items
     )
-    summary = storage.get_day_summary(chat_id, target_date)
+    clear_pending_add(chat_id)
+
+    if prompt_message is not None:
+        try:
+            await prompt_message.edit_text(
+                f"➕ <b>Add Chore — {format_date_ddmm(target_date)}</b>",
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+    if err is not None:
+        await message.answer(
+            f"⚠️ <b>Could not write chore(s) to Google Sheet:</b>\n"
+            f"<i>{html.escape(err)}</i>"
+        )
+        return True
 
     count = len(created)
-    noun = "chore" if count == 1 else "chores"
-    sheet_note = " • Synced to Sheet" if synced_to_sheet else ""
-    banner = f"{ICON_DONE} <b>Added {count} {noun} ({format_date_short(target_date)}){sheet_note}</b>"
+    ddmm = format_date_ddmm(target_date)
+    confirm_banner = f"{ICON_DONE} <b>Added {count} chore(s) to {ddmm} in Google Sheet.</b>"
 
-    checklist_html = format_checklist(summary, is_checkin=False, confirmed=False)
-    markup = checklist_keyboard(
-        summary,
-        view="t",
-        sheet_url=config.sheet_edit_url,
-        confirmed=False,
-    )
-    await message.answer(
-        f"{banner}\n\n{checklist_html}",
-        reply_markup=markup,
-        disable_web_page_preview=True,
-    )
+    now = datetime.now(config.tz)
+    today = now.date()
+    viewed_state = _last_viewed_days.get(chat_id)
+    currently_viewed_date = viewed_state.viewed_date if viewed_state is not None else today
+
+    if target_date == currently_viewed_date:
+        summary = storage.get_day_summary(chat_id, target_date)
+        if viewed_state is not None and viewed_state.message is not None:
+            refreshed_text, refreshed_markup = _render_day_card(
+                summary,
+                view=viewed_state.view,
+                config=config,
+                storage=storage,
+                chat_id=chat_id,
+                now=now,
+                existing_message_text=getattr(viewed_state.message, "text", None),
+            )
+            try:
+                await _safe_edit_message(
+                    viewed_state.message,
+                    refreshed_text,
+                    reply_markup=refreshed_markup,
+                )
+            except Exception:
+                pass
+
+        checklist_html = format_checklist(summary, is_checkin=False, confirmed=False)
+        markup = checklist_keyboard(
+            summary,
+            view="t",
+            sheet_url=config.sheet_edit_url,
+            confirmed=False,
+        )
+        sent = await message.answer(
+            f"{confirm_banner}\n\n{checklist_html}",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        record_viewed_day(chat_id, target_date, message=sent or message, view="t")
+    else:
+        await message.answer(confirm_banner, disable_web_page_preview=True)
+
+    return True
 
 
 @router.message(Command("today"))
@@ -205,18 +366,16 @@ async def cmd_add(
     today = datetime.now(config.tz).date()
     raw_text = (message.text or "").strip()
 
-    # Check if called as `/add ...` with inline arguments (or multi-line `/add\n...`)
+    # Support inline `/add ...` or `/add 22.12 ...` shortcut
     if raw_text.lower().startswith("/add"):
         remainder = raw_text[4:].strip()
         if remainder.startswith("@"):
-            # Strip optional @botusername suffix on `/add@botname ...`
             parts_cmd = remainder.split(maxsplit=1)
             remainder = parts_cmd[1].strip() if len(parts_cmd) > 1 else ""
 
         if remainder:
             clear_pending_add(message.chat.id)
             target_date = today
-            # Support optional leading date token: `/add 19.12 Read MBA book`
             first_line, *other_lines = remainder.splitlines()
             tokens = first_line.strip().split(maxsplit=1)
             if len(tokens) == 2:
@@ -224,6 +383,11 @@ async def cmd_add(
                 if maybe_date is not None:
                     target_date = maybe_date
                     remainder = "\n".join([tokens[1], *other_lines])
+            elif len(tokens) == 1 and other_lines:
+                maybe_date = parse_sheet_date(tokens[0], today)
+                if maybe_date is not None:
+                    target_date = maybe_date
+                    remainder = "\n".join(other_lines)
 
             await _handle_added_chores_reply(
                 message,
@@ -236,18 +400,30 @@ async def cmd_add(
             )
             return
 
-    set_pending_add(message.chat.id, today)
-    await message.answer(
-        format_add_chore_prompt(today, today),
-        reply_markup=add_chore_keyboard(today, today),
+    sent = await message.answer(
+        format_add_date_picker_prompt(today),
+        reply_markup=add_chore_date_picker_keyboard(today),
+    )
+    set_pending_add(
+        message.chat.id,
+        None,
+        awaiting_text=False,
+        view="t",
+        prompt_message=sent,
     )
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message) -> None:
-    if get_pending_add(message.chat.id) is not None:
+    if has_pending_add_session(message.chat.id):
+        session = _pending_add_sessions.get(message.chat.id)
         clear_pending_add(message.chat.id)
-        await message.answer("✖️ Cancelled.")
+        if session and session.prompt_message is not None:
+            try:
+                await session.prompt_message.edit_text("❌ Cancelled.", reply_markup=None)
+            except Exception:
+                pass
+        await message.answer("❌ Cancelled.")
     else:
         await message.answer("Nothing to cancel.")
 
@@ -330,7 +506,7 @@ async def cmd_stats(
 
 @router.message(
     lambda m: bool(m.text)
-    and m.chat.id in _pending_add_dates
+    and m.chat.id in _pending_add_sessions
     and not m.text.strip().startswith("/")
     and m.text.strip() not in _MENU_BUTTON_TEXTS
     and not is_apps_script_url(m.text)
@@ -341,15 +517,24 @@ async def on_pending_add_chore_text(
     storage: Storage,
     sheets: GoogleSheetClient,
 ) -> None:
-    target_date = _pending_add_dates.pop(message.chat.id, None) or datetime.now(config.tz).date()
+    session = _pending_add_sessions.get(message.chat.id)
+    if session is None:
+        return
+    if not session.awaiting_text or session.selected_date is None:
+        await message.answer(
+            "📅 Please select a day from the date picker above first, or tap ❌ Cancel."
+        )
+        return
+
     await _handle_added_chores_reply(
         message,
         chat_id=message.chat.id,
-        target_date=target_date,
+        target_date=session.selected_date,
         raw_input=message.text or "",
         config=config,
         storage=storage,
         sheets=sheets,
+        prompt_message=session.prompt_message,
     )
 
 
@@ -375,64 +560,156 @@ async def on_chore_callback(
     toast = ""
 
     if act == "add":
-        set_pending_add(chat_id, target_date)
-        await callback.message.answer(
-            format_add_chore_prompt(target_date, today),
-            reply_markup=add_chore_keyboard(target_date, today),
+        record_viewed_day(chat_id, target_date, message=callback.message, view=view)
+        preselected = target_date if target_date != today else None
+        month_start = date(target_date.year, target_date.month, 1)
+        sent = await callback.message.answer(
+            format_add_date_picker_prompt(today, month_start=month_start),
+            reply_markup=add_chore_date_picker_keyboard(
+                today,
+                selected_date=preselected,
+                month_start=month_start,
+                view=view,
+            ),
+        )
+        set_pending_add(
+            chat_id,
+            preselected,
+            awaiting_text=False,
+            view=view,
+            prompt_message=sent,
+        )
+        await callback.answer()
+        return
+
+    if act == "add_m":
+        session = _pending_add_sessions.get(chat_id)
+        selected = session.selected_date if session else None
+        month_start = date(target_date.year, target_date.month, 1)
+        set_pending_add(
+            chat_id,
+            selected,
+            awaiting_text=False,
+            view=view,
+            prompt_message=callback.message,
+        )
+        await _safe_edit_message(
+            callback.message,
+            format_add_date_picker_prompt(today, month_start=month_start),
+            reply_markup=add_chore_date_picker_keyboard(
+                today,
+                selected_date=selected,
+                month_start=month_start,
+                view=view,
+            ),
+        )
+        await callback.answer()
+        return
+
+    if act == "add_cal":
+        month_start = date(target_date.year, target_date.month, 1)
+        set_pending_add(
+            chat_id,
+            target_date,
+            awaiting_text=False,
+            view=view,
+            prompt_message=callback.message,
+        )
+        await _safe_edit_message(
+            callback.message,
+            format_add_date_picker_prompt(today, month_start=month_start),
+            reply_markup=add_chore_date_picker_keyboard(
+                today,
+                selected_date=target_date,
+                month_start=month_start,
+                view=view,
+            ),
         )
         await callback.answer()
         return
 
     if act == "add_d":
-        set_pending_add(chat_id, target_date)
+        set_pending_add(
+            chat_id,
+            target_date,
+            awaiting_text=True,
+            view=view,
+            prompt_message=callback.message,
+        )
         await _safe_edit_message(
             callback.message,
             format_add_chore_prompt(target_date, today),
-            reply_markup=add_chore_keyboard(target_date, today),
+            reply_markup=add_chore_input_keyboard(target_date, view=view),
         )
-        await callback.answer(f"Date: {format_date_short(target_date)}")
+        await callback.answer(f"Date: {format_date_ddmm(target_date)}")
         return
 
     if act == "add_x":
         clear_pending_add(chat_id)
         try:
-            await callback.message.edit_text("✖️ Cancelled.")
+            await callback.message.edit_text("❌ Cancelled.", reply_markup=None)
         except TelegramBadRequest:
             pass
         await callback.answer("Cancelled")
         return
 
     if act == "tog":
-        updated = await toggle_task_and_sync_back(sheets, storage, chat_id, callback_data.tid)
+        updated, err = await toggle_task_in_sheet(
+            sheets, storage, chat_id, callback_data.tid
+        )
+        if err is not None:
+            await callback.answer(_format_sync_alert(err), show_alert=True)
+            return
         if updated is None:
-            await callback.answer("Task not found — syncing…", show_alert=False)
-            sync_res = await sync_user_day(sheets, storage, chat_id, target_date, force=True)
-            from_cache = sync_res.from_cache
-        else:
-            synced = (
-                getattr(sheets, "has_writeback", False)
-                and updated.sheet_row > 0
-                and updated.sheet_done == updated.done
+            sync_res = await sync_user_day(
+                sheets, storage, chat_id, target_date, force=True
             )
-            suffix = " • Synced to Sheet" if synced else ""
+            if sync_res.error:
+                await callback.answer(
+                    _format_sync_alert(sync_res.error), show_alert=True
+                )
+                return
+            from_cache = sync_res.from_cache
+            toast = "🔄 Task list refreshed from Google Sheet"
+        else:
             toast = (
-                f"{ICON_DONE} Done{suffix}"
+                f"{ICON_DONE} Done • Synced to Sheet"
                 if updated.done
-                else f"{ICON_PENDING} Pending{suffix}"
+                else f"{ICON_PENDING} Pending • Synced to Sheet"
             )
     elif act == "all":
-        await set_all_done_and_sync_back(sheets, storage, chat_id, target_date, done=True)
-        toast = f"{ICON_DONE} All tasks completed!"
+        _, err = await set_all_done_in_sheet(
+            sheets, storage, chat_id, target_date, done=True
+        )
+        if err is not None:
+            await callback.answer(_format_sync_alert(err), show_alert=True)
+            return
+        toast = f"{ICON_DONE} All tasks completed in Google Sheet!"
     elif act == "none":
-        await set_all_done_and_sync_back(sheets, storage, chat_id, target_date, done=False)
-        toast = f"{ICON_PENDING} All tasks reset"
+        _, err = await set_all_done_in_sheet(
+            sheets, storage, chat_id, target_date, done=False
+        )
+        if err is not None:
+            await callback.answer(_format_sync_alert(err), show_alert=True)
+            return
+        toast = f"{ICON_PENDING} All tasks reset in Google Sheet"
     elif act in {"sync", "day", "open", "pick"}:
         sync_res = await sync_user_day(
-            sheets, storage, chat_id, target_date, force=(act == "sync")
+            sheets,
+            storage,
+            chat_id,
+            target_date,
+            force=(act in {"sync", "day", "open"}),
+            authoritative=True if act == "sync" else None,
         )
+        if act == "sync" and sync_res.error:
+            await callback.answer(
+                _format_sync_alert(sync_res.error), show_alert=True
+            )
+            return
         from_cache = sync_res.from_cache
         if act == "sync":
-            toast = "⚠️ Offline cache" if from_cache else "🔄 Synced with Google Sheet!"
+            toast = "🔄 Synced with Google Sheet!"
         elif act == "pick":
             toast = "Select tasks"
     elif act == "collapse":
@@ -447,45 +724,31 @@ async def on_chore_callback(
             confirmed=True,
         )
         await _safe_edit_message(callback.message, text, reply_markup=markup)
+        record_viewed_day(chat_id, target_date, message=callback.message, view="c")
         await callback.answer("💾 Check-in saved!")
         return
     elif act == "edit":
         view = "c"
 
     summary = storage.get_day_summary(chat_id, target_date)
-
+    effective_view = view
     if view in {"h", "hp"}:
         is_picking = (view == "hp" or act == "pick") and act != "collapse" and summary.total > 0
-        preserved_sentence = extract_hourly_push_sentence(callback.message.text)
-        text = format_hourly_briefing(
-            summary,
-            now,
-            from_cache=from_cache,
-            push_sentence=preserved_sentence,
-            chat_id=chat_id,
-            storage=storage,
-        )
-        markup = hourly_briefing_keyboard(
-            target_date,
-            has_tasks=summary.total > 0,
-            sheet_url=config.sheet_edit_url,
-            summary=summary,
-            picking=is_picking,
-        )
-    else:
-        is_checkin = view == "c"
-        text = format_checklist(
-            summary,
-            is_checkin=is_checkin,
-            confirmed=False,
-            from_cache=from_cache,
-        )
-        markup = checklist_keyboard(
-            summary,
-            view="c" if is_checkin else "t",
-            sheet_url=config.sheet_edit_url,
-            confirmed=False,
-        )
+        effective_view = "hp" if is_picking else "h"
+
+    text, markup = _render_day_card(
+        summary,
+        view=effective_view,
+        config=config,
+        storage=storage,
+        chat_id=chat_id,
+        now=now,
+        from_cache=from_cache,
+        existing_message_text=callback.message.text,
+    )
+    record_viewed_day(
+        chat_id, target_date, message=callback.message, view=effective_view
+    )
 
     changed = await _safe_edit_message(callback.message, text, reply_markup=markup)
     if not toast and not changed:
@@ -572,7 +835,10 @@ async def on_notify_callback(
             has_tasks=summary.total > 0,
             sheet_url=config.sheet_edit_url,
         )
-        await callback.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+        sent = await callback.message.answer(
+            text, reply_markup=markup, disable_web_page_preview=True
+        )
+        record_viewed_day(chat_id, target_date, message=sent, view="h")
         await callback.answer("🔔 Preview sent!")
         return
 

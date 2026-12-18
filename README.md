@@ -60,7 +60,13 @@ Start-ScheduledTask -TaskName "DailyChoresTelegramBot"
 ```
 
 ## 2-Way Sync Setup (Tick & Add Chores in Telegram → Updates Google Sheet Automatically)
-Reading from your Google Sheet works out of the box. To let Telegram **tick checkboxes** and **add new chores** directly inside your Google Sheet:
+
+### Option A — Google Service Account (Recommended for Render)
+1. In Google Cloud Console, enable the **Google Sheets API** and create a **Service Account** JSON key.
+2. Share your Google Sheet (`gid=1001`) with the Service Account's `client_email` as **Editor**.
+3. Set `GOOGLE_SERVICE_ACCOUNT_JSON` (raw JSON string or base64-encoded JSON) and `GOOGLE_SHEET_GID=1001` in Render Environment Variables (or `.env` / `GOOGLE_SERVICE_ACCOUNT_FILE` locally).
+
+### Option B — Google Apps Script Web App
 1. Open your Google Sheet → **Extensions → Apps Script**.
 2. Replace the editor code with `apps_script/Code.gs` and press **Save**.
 3. Click **Deploy → New deployment → Web app** (*Execute as: Me*, *Who has access: Anyone*) and copy the `https://script.google.com/macros/s/.../exec` URL.

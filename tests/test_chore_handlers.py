@@ -39,10 +39,13 @@ class _FakeMessage:
         self.edited: list[dict] = []
         self.reply_markup = None
 
-    async def answer(self, text: str, reply_markup=None, disable_web_page_preview: bool = True) -> None:
+    async def answer(self, text: str, reply_markup=None, disable_web_page_preview: bool = True) -> "_FakeMessage":
+        child = _FakeMessage(chat_id=self.chat.id, text=text)
+        child.reply_markup = reply_markup
         self.text = text
         self.reply_markup = reply_markup
-        self.answered.append({"text": text, "reply_markup": reply_markup})
+        self.answered.append({"text": text, "reply_markup": reply_markup, "message": child})
+        return child
 
     async def edit_text(self, text: str, reply_markup=None, disable_web_page_preview: bool = True) -> None:
         self.text = text
@@ -55,9 +58,11 @@ class _FakeCallback:
         self.message = message
         self.from_user = message.from_user
         self.toasts: list[str | None] = []
+        self.alerts: list[tuple[str | None, bool]] = []
 
     async def answer(self, text: str | None = None, show_alert: bool = False) -> None:
         self.toasts.append(text)
+        self.alerts.append((text, show_alert))
 
 
 class _FakeSheets:
@@ -265,69 +270,155 @@ class ChoreHandlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await cmd_help(cmd_msg, self.config, self.storage)  # type: ignore[arg-type]
         self.assertGreaterEqual(len(cmd_msg.answered), 7)
 
-    async def test_add_chore_flow_direct_command_and_offline_to_online_sheet_connect(self) -> None:
-        # Start with write-back initially unlinked (simulating fresh setup before /connect)
-        offline_sheets = _FakeSheets(
-            [SheetTask(self.today, 2, "Morning reading", "Learning", False)],
-            writeback=False,
-        )
+    async def test_calendar_date_picker_flow_sheet_autowrite_error_alerts_and_drift_healing(self) -> None:
+        # 1. Start viewing today's checklist (/today)
+        today_msg = _FakeMessage(chat_id=888, text="/today")
+        await cmd_today(today_msg, self.config, self.storage, self.sheets)  # type: ignore[arg-type]
+        self.assertIn("Read MBA book", today_msg.answered[-1]["text"])
 
-        # 1. User taps "➕ Add Chore" button -> receives short prompt
+        # 2. Tap "➕ Add Chore" -> displays calendar grid from today through end of month + "Select a day to add a chore:"
         prompt_msg = _FakeMessage(chat_id=888, text=BTN_ADD)
-        await cmd_add(prompt_msg, self.config, self.storage, offline_sheets)  # type: ignore[arg-type]
-        self.assertIn("Add Chore", prompt_msg.answered[-1]["text"])
+        await cmd_add(prompt_msg, self.config, self.storage, self.sheets)  # type: ignore[arg-type]
+        picker_reply = prompt_msg.answered[-1]
+        self.assertIn("Select a day to add a chore:", picker_reply["text"])
+        picker_buttons = [
+            btn.text for row in picker_reply["reply_markup"].inline_keyboard for btn in row
+        ]
+        today_ddmm = f"{self.today.day:02d}.{self.today.month:02d}"
+        self.assertIn(f"{ICON_DONE} {today_ddmm}", picker_buttons)
+        self.assertIn("❌ Cancel", picker_buttons)
 
-        # 2. User types two chores on separate lines (with bullet & hashtag category)
+        # 3. Pick a date (today) from the calendar grid -> transitions to "+ Add Chore — DD.MM" with Change Date & Cancel
+        picker_card: _FakeMessage = picker_reply["message"]
+        picker_cb = _FakeCallback(picker_card)
+        today_compact = self.today.strftime("%Y%m%d")
+        await on_chore_callback(
+            picker_cb,  # type: ignore[arg-type]
+            ChoreCb(act="add_d", d=today_compact, v="t"),
+            self.config,
+            self.storage,
+            self.sheets,  # type: ignore[arg-type]
+        )
+        self.assertIn(f"Add Chore — {today_ddmm}", picker_card.text)
+        self.assertIn("Type chore below", picker_card.text)
+        input_buttons = [
+            btn.text for row in picker_card.reply_markup.inline_keyboard for btn in row
+        ]
+        self.assertEqual(input_buttons, ["◀ Change Date", "❌ Cancel"])
+
+        # 4. Tap "◀ Change Date" -> returns to calendar grid with selected date highlighted as ✅ DD.MM
+        await on_chore_callback(
+            picker_cb,  # type: ignore[arg-type]
+            ChoreCb(act="add_cal", d=today_compact, v="t"),
+            self.config,
+            self.storage,
+            self.sheets,  # type: ignore[arg-type]
+        )
+        reopened_labels = [
+            btn.text for row in picker_card.reply_markup.inline_keyboard for btn in row
+        ]
+        self.assertIn(f"✅ {today_ddmm}", reopened_labels)
+
+        # Re-select today and submit multi-line chores (including blank whitespace lines to ignore)
+        await on_chore_callback(
+            picker_cb,  # type: ignore[arg-type]
+            ChoreCb(act="add_d", d=today_compact, v="t"),
+            self.config,
+            self.storage,
+            self.sheets,  # type: ignore[arg-type]
+        )
         input_msg = _FakeMessage(
             chat_id=888,
-            text="- Gym workout 40m #Health\n- Prepare microeconomics slides | Study",
+            text="\n   \n- Gym workout 40m\n  \nPrepare microeconomics slides\n",
         )
         await on_pending_add_chore_text(
-            input_msg, self.config, self.storage, offline_sheets  # type: ignore[arg-type]
+            input_msg, self.config, self.storage, self.sheets  # type: ignore[arg-type]
         )
-        self.assertIn(f"{ICON_DONE} <b>Added 2 chores", input_msg.answered[-1]["text"])
+        reply_html = input_msg.answered[-1]["text"]
+        self.assertIn(f"Added 2 chore(s) to {today_ddmm} in Google Sheet.", reply_html)
+        # Because added date matches currently viewed date (today), refreshed chore list is shown
+        self.assertIn("Gym workout 40m", reply_html)
+        self.assertIn("Prepare microeconomics slides", reply_html)
 
-        # Syncing CSV while write-back is still offline MUST preserve local Telegram chores!
-        await sync_user_day(offline_sheets, self.storage, 888, self.today, force=True)
+        # 5. Add chore for a DIFFERENT date (tomorrow or next month) while viewing today -> confirms without hijacking today's view
+        other_date = self.today + timedelta(days=1)
+        other_ddmm = f"{other_date.day:02d}.{other_date.month:02d}"
+        direct_msg = _FakeMessage(chat_id=888, text=f"/add {other_ddmm} Call mentor")
+        await cmd_add(direct_msg, self.config, self.storage, self.sheets)  # type: ignore[arg-type]
+        other_reply = direct_msg.answered[-1]["text"]
+        self.assertIn(f"Added 1 chore(s) to {other_ddmm} in Google Sheet.", other_reply)
+        self.assertNotIn("📋", other_reply)
+
+        # 6. Cancel button cleanly clears pending add-chore state
+        cancel_prompt = _FakeMessage(chat_id=888, text=BTN_ADD)
+        await cmd_add(cancel_prompt, self.config, self.storage, self.sheets)  # type: ignore[arg-type]
+        cancel_card: _FakeMessage = cancel_prompt.answered[-1]["message"]
+        cancel_cb = _FakeCallback(cancel_card)
+        await on_chore_callback(
+            cancel_cb,  # type: ignore[arg-type]
+            ChoreCb(act="add_x", d=today_compact, v="t"),
+            self.config,
+            self.storage,
+            self.sheets,  # type: ignore[arg-type]
+        )
+        self.assertIn("Cancelled", cancel_card.text)
+
+        # 7. On write error (e.g. write-back offline or API error), do NOT silently flip icon in Telegram; show_alert=True!
+        broken_sheets = _FakeSheets(list(self.sheets.tasks), writeback=False)
         day_tasks = self.storage.get_day_tasks(888, self.today)
-        self.assertEqual(len(day_tasks), 3)
-        self.assertEqual(day_tasks[1].title, "Gym workout 40m")
-        self.assertEqual(day_tasks[1].category, "Health")
-        self.assertEqual(day_tasks[2].category, "Study")
+        unchecked_task = next(t for t in day_tasks if not t.done)
+        checklist_card = _FakeMessage(chat_id=888, text="Checklist before failed tap")
+        fail_cb = _FakeCallback(checklist_card)
+        await on_chore_callback(
+            fail_cb,  # type: ignore[arg-type]
+            ChoreCb(act="tog", tid=unchecked_task.id, d=today_compact, v="t"),
+            self.config,
+            self.storage,
+            broken_sheets,  # type: ignore[arg-type]
+        )
+        # Message must NOT be edited/flipped, task remains False in DB, and show_alert=True was triggered
+        self.assertEqual(len(checklist_card.edited), 0)
+        still_unchecked = self.storage.get_task(888, unchecked_task.id)
+        assert still_unchecked is not None
+        self.assertFalse(still_unchecked.done)
+        alert_text, alert_flag = fail_cb.alerts[-1]
+        self.assertTrue(alert_flag)
+        self.assertIn("Sync failed", alert_text or "")
 
-        # Tick one local chore and one sheet chore before connecting write-back
-        self.storage.toggle_task(888, day_tasks[0].id)
-        self.storage.toggle_task(888, day_tasks[1].id)
+        # 8. Stale drift healing (row 176 'get book from universiy' green in DB while FALSE in Google Sheet)
+        self.sheets.tasks.append(
+            SheetTask(self.today, 176, "get book from universiy", "", False)
+        )
+        await sync_user_day(self.sheets, self.storage, 888, self.today, force=True)
+        row176_task = next(
+            t for t in self.storage.get_day_tasks(888, self.today) if t.sheet_row == 176
+        )
+        # Artificially corrupt local SQLite state to done=True while sheet_done=False (legacy bug)
+        self.storage.toggle_task(888, row176_task.id)
+        self.assertTrue(self.storage.get_task(888, row176_task.id).done)  # type: ignore[union-attr]
+        # Pressing 🔄 Sync heals the drift back to False matching Google Sheet Column C!
+        sync_card = _FakeMessage(chat_id=888, text="Before sync")
+        sync_cb = _FakeCallback(sync_card)
+        await on_chore_callback(
+            sync_cb,  # type: ignore[arg-type]
+            ChoreCb(act="sync", d=today_compact, v="t"),
+            self.config,
+            self.storage,
+            self.sheets,  # type: ignore[arg-type]
+        )
+        healed = self.storage.get_task(888, row176_task.id)
+        assert healed is not None
+        self.assertFalse(healed.done)
+        self.assertFalse(healed.sheet_done)
 
-        # 3. User pastes deployed Apps Script Web App URL directly into Telegram chat!
+        # 9. /connect and paste Apps Script URL still work cleanly
+        offline_sheets = _FakeSheets([], writeback=False)
         url_msg = _FakeMessage(
             chat_id=888,
             text="https://script.google.com/macros/s/AKfycbxTestWebhookUrl12345/exec",
         )
         await on_apps_script_url_pasted(url_msg, self.storage, offline_sheets)  # type: ignore[arg-type]
         self.assertIn("2-Way Google Sheet Sync Active!", url_msg.answered[-1]["text"])
-        self.assertTrue(offline_sheets.has_writeback)
-
-        # Pending local chores AND ticks were automatically flushed into Google Sheets!
-        sheet_titles = [t.title for t in offline_sheets.tasks]
-        self.assertIn("Gym workout 40m", sheet_titles)
-        self.assertIn("Prepare microeconomics slides", sheet_titles)
-        by_title = {t.title: t for t in offline_sheets.tasks}
-        self.assertTrue(by_title["Morning reading"].sheet_done)
-        self.assertTrue(by_title["Gym workout 40m"].sheet_done)
-        self.assertFalse(by_title["Prepare microeconomics slides"].sheet_done)
-
-        # 4. Direct `/add 19.12 Call mentor` adds straight to tomorrow and syncs immediately to Google Sheets
-        tomorrow = self.today + timedelta(days=1)
-        tom_short = f"{tomorrow.day}.{tomorrow.month:02d}"
-        direct_msg = _FakeMessage(chat_id=888, text=f"/add {tom_short} Call mentor")
-        await cmd_add(direct_msg, self.config, self.storage, offline_sheets)  # type: ignore[arg-type]
-        self.assertIn("Synced to Sheet", direct_msg.answered[-1]["text"])
-        tom_sheet_tasks = [t for t in offline_sheets.tasks if t.task_date == tomorrow]
-        self.assertEqual(len(tom_sheet_tasks), 1)
-        self.assertEqual(tom_sheet_tasks[0].title, "Call mentor")
-
-        # 5. `/connect` without args renders concise setup status
         guide_msg = _FakeMessage(chat_id=888, text="/connect")
         await cmd_connect(guide_msg, self.config, self.storage, offline_sheets)  # type: ignore[arg-type]
         self.assertIn("2-Way Google Sheet Sync", guide_msg.answered[-1]["text"])

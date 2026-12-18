@@ -22,6 +22,8 @@ from bot.formatter import (
 from bot.keyboards import (
     BTN_ADD,
     ChoreCb,
+    add_chore_date_picker_keyboard,
+    add_chore_input_keyboard,
     add_chore_keyboard,
     checklist_keyboard,
     hourly_briefing_keyboard,
@@ -223,6 +225,52 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         self.assertIn(extracted, text)
         plain_done = done_text.replace("<b>", "").replace("</b>", "")
         self.assertIsNone(extract_hourly_push_sentence(plain_done))
+
+    def test_month_end_calendar_date_picker_grid_and_highlights(self) -> None:
+        today = date(2026, 12, 18)
+        selected = date(2026, 12, 22)
+
+        # Default current-month grid: 18.12 through 31.12 inclusive (14 days) in rows of 4
+        kb = add_chore_date_picker_keyboard(today, selected_date=selected)
+        day_rows = kb.inline_keyboard[:-1]
+        self.assertEqual([len(r) for r in day_rows], [4, 4, 4, 2])
+
+        day_labels = [btn.text for r in day_rows for btn in r]
+        self.assertEqual(len(day_labels), 14)
+        self.assertEqual(day_labels[0], f"{ICON_DONE} 18.12")
+        self.assertEqual(day_labels[1], "19.12")
+        self.assertEqual(day_labels[4], "✅ 22.12")
+        self.assertEqual(day_labels[-1], "31.12")
+
+        bottom_labels = [btn.text for btn in kb.inline_keyboard[-1]]
+        self.assertEqual(bottom_labels, ["Next Month ▶", "❌ Cancel"])
+
+        # Future month grid (Jan 2027): 01.01 through 31.01 + Prev/Next Month + Cancel
+        jan_kb = add_chore_date_picker_keyboard(
+            today, month_start=date(2027, 1, 1)
+        )
+        jan_all_labels = [btn.text for r in jan_kb.inline_keyboard for btn in r]
+        self.assertIn("01.01", jan_all_labels)
+        self.assertIn("31.01", jan_all_labels)
+        self.assertIn("◀ Prev Month", jan_all_labels)
+        self.assertIn("Next Month ▶", jan_all_labels)
+        self.assertIn("❌ Cancel", jan_all_labels)
+
+        # Input step keyboard has Change Date & Cancel; all callback_data <= 64 bytes
+        in_kb = add_chore_input_keyboard(selected)
+        self.assertEqual(
+            [btn.text for btn in in_kb.inline_keyboard[0]],
+            ["◀ Change Date", "❌ Cancel"],
+        )
+        for markup in (kb, jan_kb, in_kb):
+            for row in markup.inline_keyboard:
+                for btn in row:
+                    if btn.callback_data:
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+        prompt = format_add_chore_prompt(selected, today)
+        self.assertIn("Add Chore — 22.12", prompt)
+        self.assertIn("Type chore below", prompt)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@
 
 const SECRET_TOKEN = "";
 const DEFAULT_SHEET_ID = "1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A";
+const DEFAULT_SHEET_GID = 1001;
 const DEFAULT_SHEET_NAME = "Daily Chores";
 
 function doGet() {
@@ -105,6 +106,15 @@ function resolveSpreadsheetAndSheet(body) {
       }
     }
   }
+  if (!sheet && DEFAULT_SHEET_GID !== null) {
+    const allSheets = ss.getSheets();
+    for (let i = 0; i < allSheets.length; i++) {
+      if (allSheets[i].getSheetId() === Number(DEFAULT_SHEET_GID)) {
+        sheet = allSheets[i];
+        break;
+      }
+    }
+  }
   if (!sheet) {
     sheet = ss.getSheetByName(DEFAULT_SHEET_NAME) || ss.getSheets()[0];
   }
@@ -112,14 +122,20 @@ function resolveSpreadsheetAndSheet(body) {
 }
 
 function detectColumns(sheet) {
-  const lastCol = Math.max(4, sheet.getLastColumn());
+  const lastCol = Math.max(3, sheet.getLastColumn());
   const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
+  const dayCol = findCol(headers, ["day", "date"], 1);
+  const taskCol = findCol(headers, ["task / activity", "task", "activity", "chore", "todo"], 2);
+  const explicitDoneCol = findCol(headers, ["done", "status", "completed", "check"], 0);
+  const explicitCatCol = findCol(headers, ["category", "tag", "group", "type"], 0);
+  const doneCol = explicitDoneCol || (explicitCatCol === 3 ? 4 : 3);
+  const catCol = explicitCatCol && explicitCatCol !== doneCol ? explicitCatCol : 0;
   return {
-    dayCol: findCol(headers, ["day", "date"], 1),
-    taskCol: findCol(headers, ["task / activity", "task", "activity", "chore", "todo"], 2),
-    catCol: findCol(headers, ["category", "tag", "group", "type"], 3),
-    doneCol: findCol(headers, ["done", "status", "completed", "check"], 4),
-    totalCols: lastCol,
+    dayCol: dayCol,
+    taskCol: taskCol,
+    catCol: catCol,
+    doneCol: doneCol,
+    totalCols: Math.max(lastCol, doneCol, catCol),
   };
 }
 
@@ -343,10 +359,13 @@ function placeSingleTask(sheet, cols, targetDm, dayLabel, title, category, done)
     let seenDm = null;
     let firstEmptySlotRow = 0;
     let lastRowForDate = 0;
+    let firstLaterDateRow = 0;
     let existingDayDisplay = "";
+    const targetSortKey = dmToSortKey(targetDm);
 
     for (let i = 0; i < displayRows.length; i++) {
       const rawDayDisplay = String(displayRows[i][cols.dayCol - 1] || "").trim();
+      const taskText = String(displayRows[i][cols.taskCol - 1] || "").trim();
       const parsedDm = parseRowDayMonth(rawDayDisplay, rawRows[i][cols.dayCol - 1]);
       if (parsedDm !== null) {
         seenDm = parsedDm;
@@ -354,20 +373,27 @@ function placeSingleTask(sheet, cols, targetDm, dayLabel, title, category, done)
         seenDm = null;
       }
 
-      if (seenDm === targetDm) {
+      const rowDm = rawDayDisplay ? parsedDm : (taskText ? seenDm : null);
+      if (rowDm === targetDm) {
         const rowNum = i + 2;
         lastRowForDate = rowNum;
         if (rawDayDisplay && !existingDayDisplay) {
           existingDayDisplay = rawDayDisplay;
         }
-        const taskText = String(displayRows[i][cols.taskCol - 1] || "").trim();
-        if (!taskText && !firstEmptySlotRow) {
+        if (parsedDm === targetDm && !taskText && !firstEmptySlotRow) {
           firstEmptySlotRow = rowNum;
         }
+      } else if (
+        rowDm !== null &&
+        targetSortKey > 0 &&
+        dmToSortKey(rowDm) > targetSortKey &&
+        !firstLaterDateRow
+      ) {
+        firstLaterDateRow = i + 2;
       }
     }
 
-    // 1. Fill first pre-allocated blank row for that date (preserves 10-row daily template!)
+    // 1. Fill first pre-allocated blank row for that date
     if (firstEmptySlotRow >= 2) {
       sheet.getRange(firstEmptySlotRow, cols.taskCol).setValue(title);
       if (category && cols.catCol) {
@@ -392,6 +418,21 @@ function placeSingleTask(sheet, cols, targetDm, dayLabel, title, category, done)
       setCheckboxDone(sheet, newRow, cols.doneCol, done);
       return newRow;
     }
+
+    // 3a. Date does not exist yet, but a later date exists -> insert chronologically before firstLaterDateRow
+    if (firstLaterDateRow >= 2) {
+      sheet.insertRowBefore(firstLaterDateRow);
+      const newRow = firstLaterDateRow;
+      const dayCell = sheet.getRange(newRow, cols.dayCol);
+      dayCell.setNumberFormat("@");
+      dayCell.setValue(dayLabel);
+      sheet.getRange(newRow, cols.taskCol).setValue(title);
+      if (category && cols.catCol) {
+        sheet.getRange(newRow, cols.catCol).setValue(category);
+      }
+      setCheckboxDone(sheet, newRow, cols.doneCol, done);
+      return newRow;
+    }
   }
 
   // 3. Date does not exist yet in the sheet -> append a new row at the bottom
@@ -405,6 +446,17 @@ function placeSingleTask(sheet, cols, targetDm, dayLabel, title, category, done)
   }
   setCheckboxDone(sheet, appendRow, cols.doneCol, done);
   return appendRow;
+}
+
+function dmToSortKey(dm) {
+  if (!dm) {
+    return 0;
+  }
+  const parts = String(dm).split(".");
+  if (parts.length < 2) {
+    return 0;
+  }
+  return Number(parts[1]) * 100 + Number(parts[0]);
 }
 
 function normalizeTitle(val) {

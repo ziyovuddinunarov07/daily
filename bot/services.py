@@ -1,4 +1,4 @@
-"""High-level synchronization, 2-way Google Sheet write-back, and chore creation services."""
+"""High-level synchronization, strict 2-way Google Sheet write-back, and chore creation services."""
 
 from __future__ import annotations
 
@@ -14,13 +14,13 @@ from bot.storage import Storage
 logger = logging.getLogger(__name__)
 
 _LEADING_BULLET_RE = re.compile(
-    r"^(?:[-*•▪‣➕🔸🟢⚪🔹]|\d+[.)])\s*(?:\[[xX✓✔✅ ]\]\s*)?"
+    r"^(?:[-*•▪‣➕🔸🔶🟢⚪🔹]|\d+[.)])\s*(?:\[[xX✓✔✅ ]\]\s*)?"
 )
 _TRAILING_HASHTAG_RE = re.compile(r"^(.*\S)\s+#([A-Za-z0-9_/-]{2,24})$")
 
 
 def parse_chore_input_lines(raw_text: str) -> list[tuple[str, str]]:
-    """Parse one or multiple lines of user chore text into [(title, category), ...]."""
+    """Parse one or multiple lines of user chore text into [(title, category), ...], ignoring blank lines."""
     items: list[tuple[str, str]] = []
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
@@ -50,8 +50,10 @@ async def flush_pending_to_sheet(
     storage: Storage,
     chat_id: int,
     target_date: date | None = None,
+    *,
+    include_ticks: bool = True,
 ) -> int:
-    """Push any unsynced local Telegram chores and pending checkbox ticks to Google Sheets."""
+    """Push any unsynced local Telegram chores (and optional pending ticks) to Google Sheets."""
     if not getattr(sheets, "has_writeback", False):
         return 0
 
@@ -86,17 +88,18 @@ async def flush_pending_to_sheet(
                                     chat_id, task.id, done=True, sheet_row=row_num
                                 )
 
-    pending_ticks = storage.list_pending_tick_sync_tasks(chat_id, target_date)
-    for task in pending_ticks:
-        ok = await sheets.push_task_done(
-            row_number=task.sheet_row,
-            task_date=task.task_date,
-            title=task.title,
-            done=task.done,
-        )
-        if ok:
-            storage.mark_task_sheet_synced(chat_id, task.id, done=task.done)
-            synced_count += 1
+    if include_ticks:
+        pending_ticks = storage.list_pending_tick_sync_tasks(chat_id, target_date)
+        for task in pending_ticks:
+            ok = await sheets.push_task_done(
+                row_number=task.sheet_row,
+                task_date=task.task_date,
+                title=task.title,
+                done=task.done,
+            )
+            if ok:
+                storage.mark_task_sheet_synced(chat_id, task.id, done=task.done)
+                synced_count += 1
 
     return synced_count
 
@@ -108,17 +111,20 @@ async def sync_user_day(
     target_date: date,
     *,
     force: bool = False,
+    authoritative: bool | None = None,
 ) -> SyncResult:
-    """Sync a single date from Google Sheets into SQLite, falling back to cache on error."""
+    """Sync a single date from Google Sheets into SQLite, using fresh Column A-C values as source of truth."""
     try:
-        if getattr(sheets, "has_writeback", False):
-            await flush_pending_to_sheet(sheets, storage, chat_id, target_date)
+        has_wb = bool(getattr(sheets, "has_writeback", False))
+        if has_wb:
+            await flush_pending_to_sheet(
+                sheets, storage, chat_id, target_date, include_ticks=False
+            )
         all_tasks = await sheets.fetch_all_tasks(target_date, force=force)
-        tasks = storage.sync_day_tasks(chat_id, target_date, all_tasks)
-        if getattr(sheets, "has_writeback", False):
-            flushed = await flush_pending_to_sheet(sheets, storage, chat_id, target_date)
-            if flushed > 0:
-                tasks = storage.get_day_tasks(chat_id, target_date)
+        trust_sheet = authoritative if authoritative is not None else has_wb
+        tasks = storage.sync_day_tasks(
+            chat_id, target_date, all_tasks, authoritative_sheet=trust_sheet
+        )
         return SyncResult(tasks=tasks, from_cache=False, fetched_rows=len(all_tasks))
     except Exception as exc:
         logger.warning("Falling back to cached tasks for %s on %s: %s", chat_id, target_date, exc)
@@ -134,22 +140,268 @@ async def sync_user_recent_history(
     *,
     days: int = 31,
     force: bool = False,
+    authoritative: bool | None = None,
 ) -> tuple[bool, str | None]:
     """Sync all dates present in the sheet (up to trailing N days) for rich stats."""
     try:
-        if getattr(sheets, "has_writeback", False):
-            await flush_pending_to_sheet(sheets, storage, chat_id)
+        has_wb = bool(getattr(sheets, "has_writeback", False))
+        if has_wb:
+            await flush_pending_to_sheet(
+                sheets, storage, chat_id, include_ticks=False
+            )
         all_tasks = await sheets.fetch_all_tasks(end_date, force=force)
         start_date = end_date - timedelta(days=days - 1)
         dates_in_sheet = sorted(
             {t.task_date for t in all_tasks if start_date <= t.task_date <= end_date}
         )
+        trust_sheet = authoritative if authoritative is not None else has_wb
         for day in dates_in_sheet:
-            storage.sync_day_tasks(chat_id, day, all_tasks)
+            storage.sync_day_tasks(
+                chat_id,
+                day,
+                all_tasks,
+                authoritative_sheet=trust_sheet,
+            )
         return True, None
     except Exception as exc:
         logger.warning("Failed to sync recent history for %s: %s", chat_id, exc)
         return False, str(exc)
+
+
+async def toggle_task_in_sheet(
+    sheets: GoogleSheetClient,
+    storage: Storage,
+    chat_id: int,
+    task_id: int,
+) -> tuple[ChoreTask | None, str | None]:
+    """Write toggled checkbox boolean to Google Sheets FIRST, updating SQLite only on confirmed success."""
+    task = storage.get_task(chat_id, task_id)
+    if task is None:
+        return None, None
+
+    desired_done = not task.done
+    target_row = task.sheet_row
+
+    if target_row <= 0:
+        if hasattr(sheets, "write_new_tasks"):
+            created_rows, add_err = await sheets.write_new_tasks(
+                task_date=task.task_date,
+                items=[(task.title, task.category)],
+            )
+        elif getattr(sheets, "has_writeback", False) and hasattr(sheets, "push_add_tasks"):
+            created_rows = await sheets.push_add_tasks(
+                task_date=task.task_date,
+                items=[(task.title, task.category)],
+            )
+            add_err = (
+                None
+                if created_rows
+                else (getattr(sheets, "last_error", None) or "Failed to create row in Google Sheet.")
+            )
+        else:
+            created_rows = None
+            add_err = (
+                "Google Sheets write access is not configured. "
+                "Set GOOGLE_SERVICE_ACCOUNT_JSON or /connect Apps Script."
+            )
+
+        if not created_rows or created_rows[0] <= 0:
+            return None, add_err or "Failed to create task row in Google Sheet."
+        target_row = created_rows[0]
+        storage.mark_task_sheet_synced(chat_id, task.id, done=False, sheet_row=target_row)
+
+    if hasattr(sheets, "write_task_done"):
+        ok, actual_row, err = await sheets.write_task_done(
+            row_number=target_row,
+            task_date=task.task_date,
+            title=task.title,
+            done=desired_done,
+        )
+    elif getattr(sheets, "has_writeback", False):
+        ok = await sheets.push_task_done(
+            row_number=target_row,
+            task_date=task.task_date,
+            title=task.title,
+            done=desired_done,
+        )
+        actual_row = target_row
+        err = (
+            None
+            if ok
+            else (getattr(sheets, "last_error", None) or "Failed to update checkbox in Google Sheet.")
+        )
+    else:
+        ok = False
+        actual_row = target_row
+        err = (
+            "Google Sheets write access is not configured. "
+            "Set GOOGLE_SERVICE_ACCOUNT_JSON or /connect Apps Script."
+        )
+
+    if not ok:
+        return None, err or "Failed to update checkbox in Google Sheet."
+
+    updated = storage.set_task_done_synced(
+        chat_id,
+        task.id,
+        done=desired_done,
+        sheet_row=actual_row,
+    )
+    return updated, None
+
+
+async def set_all_done_in_sheet(
+    sheets: GoogleSheetClient,
+    storage: Storage,
+    chat_id: int,
+    task_date: date,
+    *,
+    done: bool,
+) -> tuple[list[ChoreTask] | None, str | None]:
+    """Batch-write checkbox booleans for all tasks on task_date FIRST, updating SQLite only on success."""
+    tasks = storage.get_day_tasks(chat_id, task_date)
+    if not tasks:
+        return [], None
+
+    unsynced = [t for t in tasks if t.sheet_row <= 0]
+    if unsynced:
+        if hasattr(sheets, "write_new_tasks"):
+            new_rows, add_err = await sheets.write_new_tasks(
+                task_date=task_date,
+                items=[(t.title, t.category) for t in unsynced],
+            )
+        elif getattr(sheets, "has_writeback", False) and hasattr(sheets, "push_add_tasks"):
+            new_rows = await sheets.push_add_tasks(
+                task_date=task_date,
+                items=[(t.title, t.category) for t in unsynced],
+            )
+            add_err = None if new_rows else "Failed to create missing rows in Google Sheet."
+        else:
+            return (
+                None,
+                "Google Sheets write access is not configured. Set GOOGLE_SERVICE_ACCOUNT_JSON or /connect Apps Script.",
+            )
+
+        if not new_rows or len(new_rows) != len(unsynced):
+            return None, add_err or "Failed to create missing rows in Google Sheet."
+
+        for task, r_num in zip(unsynced, new_rows):
+            storage.mark_task_sheet_synced(chat_id, task.id, done=False, sheet_row=r_num)
+        tasks = storage.get_day_tasks(chat_id, task_date)
+
+    batch_pairs = [(t.sheet_row, t.title) for t in tasks if t.sheet_row > 0]
+    if hasattr(sheets, "write_all_done"):
+        ok, row_map, err = await sheets.write_all_done(
+            task_date=task_date,
+            tasks=batch_pairs,
+            done=done,
+        )
+    elif getattr(sheets, "has_writeback", False) and hasattr(sheets, "push_set_all_done"):
+        ok = await sheets.push_set_all_done(
+            task_date=task_date,
+            tasks=batch_pairs,
+            done=done,
+        )
+        row_map = {}
+        err = (
+            None
+            if ok
+            else (getattr(sheets, "last_error", None) or "Failed to batch-update Google Sheet.")
+        )
+    elif getattr(sheets, "has_writeback", False):
+        ok = True
+        row_map = {}
+        err = None
+        for t in tasks:
+            item_ok = await sheets.push_task_done(
+                row_number=t.sheet_row,
+                task_date=t.task_date,
+                title=t.title,
+                done=done,
+            )
+            if not item_ok:
+                ok = False
+                err = getattr(sheets, "last_error", None) or "Failed to update all rows in Google Sheet."
+                break
+    else:
+        return (
+            None,
+            "Google Sheets write access is not configured. Set GOOGLE_SERVICE_ACCOUNT_JSON or /connect Apps Script.",
+        )
+
+    if not ok:
+        return None, err or "Failed to batch-update checkboxes in Google Sheet."
+
+    tid_row_updates = {
+        t.id: row_map[t.sheet_row]
+        for t in tasks
+        if t.sheet_row in row_map and row_map[t.sheet_row] > 0
+    }
+    storage.set_tasks_done_synced(
+        chat_id,
+        [t.id for t in tasks],
+        done=done,
+        row_updates=tid_row_updates,
+    )
+    return storage.get_day_tasks(chat_id, task_date), None
+
+
+async def add_chores_to_sheet(
+    sheets: GoogleSheetClient,
+    storage: Storage,
+    chat_id: int,
+    target_date: date,
+    items: list[tuple[str, str]],
+) -> tuple[list[ChoreTask], str | None]:
+    """Write one or more chores directly into Google Sheets for target_date, then persist with exact row numbers."""
+    cleaned = [(t.strip(), c.strip()) for t, c in items if t and t.strip()]
+    if not cleaned:
+        return [], None
+
+    if hasattr(sheets, "write_new_tasks"):
+        assigned_rows, err = await sheets.write_new_tasks(
+            task_date=target_date,
+            items=cleaned,
+        )
+    elif getattr(sheets, "has_writeback", False) and hasattr(sheets, "push_add_tasks"):
+        assigned_rows = await sheets.push_add_tasks(task_date=target_date, items=cleaned)
+        err = (
+            None
+            if (assigned_rows and len(assigned_rows) == len(cleaned))
+            else (getattr(sheets, "last_error", None) or "Failed to write chores to Google Sheet.")
+        )
+    else:
+        return (
+            [],
+            "Google Sheets write access is not configured. Set GOOGLE_SERVICE_ACCOUNT_JSON or /connect Apps Script.",
+        )
+
+    if not assigned_rows or len(assigned_rows) != len(cleaned):
+        return [], err or "Failed to write chores to Google Sheet."
+
+    existing_rows = {t.sheet_row for t in storage.get_day_tasks(chat_id, target_date)}
+    created_tasks: list[ChoreTask] = []
+    for (title, category), row_num in zip(cleaned, assigned_rows):
+        if row_num in existing_rows and row_num > 0:
+            # Row number shifted an existing cached task; perform a clean day re-sync below
+            continue
+        task = storage.add_task(
+            chat_id,
+            target_date,
+            title,
+            category,
+            sheet_row=max(0, row_num),
+            done=False,
+        )
+        created_tasks.append(task)
+
+    if len(created_tasks) != len(cleaned):
+        await sync_user_day(sheets, storage, chat_id, target_date, force=True)
+        day_tasks = storage.get_day_tasks(chat_id, target_date)
+        by_row = {t.sheet_row: t for t in day_tasks}
+        created_tasks = [by_row[r] for r in assigned_rows if r in by_row]
+
+    return created_tasks, None
 
 
 async def toggle_task_and_sync_back(
@@ -158,34 +410,8 @@ async def toggle_task_and_sync_back(
     chat_id: int,
     task_id: int,
 ) -> ChoreTask | None:
-    """Toggle a task locally and immediately push 2-way checkbox update to Google Sheets."""
-    updated = storage.toggle_task(chat_id, task_id)
-    if updated is None:
-        return None
-
-    # If this task was added locally before write-back was active, create its sheet row first
-    if updated.sheet_row == 0 and getattr(sheets, "has_writeback", False) and hasattr(
-        sheets, "push_add_tasks"
-    ):
-        created_rows = await sheets.push_add_tasks(
-            task_date=updated.task_date,
-            items=[(updated.title, updated.category)],
-        )
-        if created_rows and created_rows[0] > 0:
-            storage.mark_task_sheet_synced(
-                chat_id, updated.id, done=False, sheet_row=created_rows[0]
-            )
-            updated = storage.get_task(chat_id, task_id) or updated
-
-    wrote = await sheets.push_task_done(
-        row_number=updated.sheet_row,
-        task_date=updated.task_date,
-        title=updated.title,
-        done=updated.done,
-    )
-    if wrote:
-        storage.mark_task_sheet_synced(chat_id, updated.id, done=updated.done)
-        updated = storage.get_task(chat_id, task_id) or updated
+    """Backward-compatible wrapper around toggle_task_in_sheet."""
+    updated, _ = await toggle_task_in_sheet(sheets, storage, chat_id, task_id)
     return updated
 
 
@@ -197,40 +423,11 @@ async def set_all_done_and_sync_back(
     *,
     done: bool,
 ) -> list[ChoreTask]:
-    """Mark all tasks for a date done/undone and sync checkboxes back to Google Sheets."""
-    if getattr(sheets, "has_writeback", False):
-        await flush_pending_to_sheet(sheets, storage, chat_id, task_date)
-
-    tasks = storage.set_all_tasks_done(chat_id, task_date, done=done)
-    if not tasks:
-        return tasks
-
-    if hasattr(sheets, "push_set_all_done"):
-        wrote = await sheets.push_set_all_done(
-            task_date=task_date,
-            tasks=[(t.sheet_row, t.title) for t in tasks if t.sheet_row > 0],
-            done=done,
-        )
-        if wrote:
-            storage.mark_day_tasks_sheet_synced(chat_id, task_date, done=done)
-            return storage.get_day_tasks(chat_id, task_date)
-    else:
-        all_ok = True
-        for task in tasks:
-            ok = await sheets.push_task_done(
-                row_number=task.sheet_row,
-                task_date=task.task_date,
-                title=task.title,
-                done=task.done,
-            )
-            if ok:
-                storage.mark_task_sheet_synced(chat_id, task.id, done=task.done)
-            else:
-                all_ok = False
-        if all_ok:
-            return storage.get_day_tasks(chat_id, task_date)
-
-    return tasks
+    """Backward-compatible wrapper around set_all_done_in_sheet."""
+    tasks, _ = await set_all_done_in_sheet(
+        sheets, storage, chat_id, task_date, done=done
+    )
+    return tasks if tasks is not None else storage.get_day_tasks(chat_id, task_date)
 
 
 async def add_chores_and_sync_back(
@@ -240,29 +437,11 @@ async def add_chores_and_sync_back(
     target_date: date,
     items: list[tuple[str, str]],
 ) -> tuple[list[ChoreTask], bool]:
-    """Add one or more chores for target_date in SQLite and write them to Google Sheets."""
-    cleaned = [(t.strip(), c.strip()) for t, c in items if t.strip()]
-    if not cleaned:
-        return [], False
-
-    assigned_rows: list[int] | None = None
-    if getattr(sheets, "has_writeback", False) and hasattr(sheets, "push_add_tasks"):
-        assigned_rows = await sheets.push_add_tasks(task_date=target_date, items=cleaned)
-
-    synced_to_sheet = bool(assigned_rows and len(assigned_rows) == len(cleaned))
-    created_tasks: list[ChoreTask] = []
-    for idx, (title, category) in enumerate(cleaned):
-        row_num = assigned_rows[idx] if (synced_to_sheet and assigned_rows) else 0
-        task = storage.add_task(
-            chat_id,
-            target_date,
-            title,
-            category,
-            sheet_row=max(0, row_num),
-        )
-        created_tasks.append(task)
-
-    return created_tasks, synced_to_sheet
+    """Backward-compatible wrapper around add_chores_to_sheet."""
+    created, err = await add_chores_to_sheet(
+        sheets, storage, chat_id, target_date, items
+    )
+    return created, (err is None and len(created) > 0)
 
 
 async def connect_writeback_url(
@@ -292,5 +471,5 @@ async def connect_writeback_url(
         if is_workspace_db:
             persist_env_var("GOOGLE_APPS_SCRIPT_SECRET", secret.strip())
 
-    flushed = await flush_pending_to_sheet(sheets, storage, chat_id)
+    flushed = await flush_pending_to_sheet(sheets, storage, chat_id, include_ticks=True)
     return True, info, flushed
