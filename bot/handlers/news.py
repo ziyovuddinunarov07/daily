@@ -132,6 +132,7 @@ async def on_news_callback(
             if callback.from_user and callback.from_user.first_name
             else (user.first_name if user else "")
         )
+        two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
         text = format_welcome(
             first_name=first_name,
             summary=summary,
@@ -139,6 +140,7 @@ async def on_news_callback(
             checkin_time=checkin_str,
             chat_id=chat_id,
             from_cache=sync_res.from_cache,
+            two_way_enabled=two_way_on,
         )
         await _safe_edit_news_message(
             callback.message,

@@ -15,6 +15,9 @@ from bot.news import NEWS_CATEGORIES
 if TYPE_CHECKING:
     from bot.storage import Storage
 
+ICON_DONE = "🟢"
+ICON_PENDING = "🔸"
+
 _CATEGORY_ICONS = {
     "learning": "📚",
     "study": "📚",
@@ -242,7 +245,7 @@ def format_date_short(d: date) -> str:
 
 
 def _format_task_line(idx: int, task: ChoreTask, *, strike_done: bool = True) -> str:
-    icon = "✅" if task.done else "⬜"
+    icon = ICON_DONE if task.done else ICON_PENDING
     safe_title = html.escape(task.title)
     if task.done and strike_done:
         title_part = f"<s>{safe_title}</s>"
@@ -258,16 +261,16 @@ def _format_task_line(idx: int, task: ChoreTask, *, strike_done: bool = True) ->
 
 
 def hourly_progress_squares(completed: int, total: int, width: int = 10) -> str:
-    """Render the 10-square green/white progress bar for hourly accountability notifications."""
+    """Render the 10-block progress bar for hourly accountability notifications."""
     if total <= 0:
-        return "⬜️" * width
+        return "▫️" * width
     ratio = max(0.0, min(1.0, completed / total))
     filled = round(ratio * width)
-    return "🟩" * filled + "⬜️" * (width - filled)
+    return "🟩" * filled + "▫️" * (width - filled)
 
 
 def _format_hourly_task_line(idx: int, task: ChoreTask) -> str:
-    icon = "✅" if task.done else "⬜️"
+    icon = ICON_DONE if task.done else ICON_PENDING
     safe_title = html.escape(task.title)
     title_part = safe_title if task.done else f"<b>{safe_title}</b>"
     cat_part = ""
@@ -285,34 +288,32 @@ def format_welcome(
     checkin_time: str,
     chat_id: int,
     from_cache: bool = False,
+    two_way_enabled: bool = False,
 ) -> str:
     name = html.escape(first_name or "there")
     today_label = format_date_long(summary.task_date)
-    sheet_status = "⚠️ Cached mode (Google Sheet unreachable)" if from_cache else "🟢 Connected & synced live"
+    if from_cache:
+        sheet_status = "⚠️ Offline cache"
+    elif two_way_enabled:
+        sheet_status = "🟢 2-Way Live Sync"
+    else:
+        sheet_status = "🟡 Connected (link 2-way in ⚙️ Settings)"
 
     if summary.total == 0:
-        today_block = (
-            f"📭 No tasks are written for <b>{format_date_short(summary.task_date)}</b> yet.\n"
-            f"<i>Add your tasks in the Google Sheet anytime — I sync automatically every hour!</i>"
-        )
+        today_block = f"📭 No chores for <b>{format_date_short(summary.task_date)}</b> yet."
     else:
         today_block = (
-            f"📋 <b>Today's Snapshot:</b> {summary.completed}/{summary.total} completed\n"
+            f"📋 <b>Today:</b> {summary.completed}/{summary.total}\n"
             f"{progress_bar(summary.completed, summary.total)}"
         )
 
     return (
         f"✨ <b>Welcome, {name}!</b>\n\n"
-        f"I'm your <b>Personal Productivity &amp; World News Assistant</b>.\n\n"
-        f"📅 <b>Today:</b> {today_label}\n"
-        f"🔗 <b>Sheet Status:</b> {sheet_status}\n"
-        f"⏰ <b>Hourly Push:</b> 07:00 – 23:00 (<code>{html.escape(tz_name)}</code>)\n"
-        f"🌙 <b>Evening Check-In:</b> Daily at <b>{html.escape(checkin_time)}</b>\n"
-        f"📰 <b>World News:</b> Live global briefings inside Telegram\n"
-        f"🆔 <b>Your Chat ID:</b> <code>{chat_id}</code>\n\n"
-        f"{today_block}\n\n"
-        f"Use the menu buttons below anytime to view today's tasks, check items off, "
-        f"read international news, review stats, or tune your schedule."
+        f"📅 <b>{today_label}</b>\n"
+        f"🔗 <b>Sheet:</b> {sheet_status}\n"
+        f"⏰ <b>Push:</b> 07:00–23:00 • 🌙 <b>{html.escape(checkin_time)}</b> (<code>{html.escape(tz_name)}</code>)\n"
+        f"🆔 <b>ID:</b> <code>{chat_id}</code>\n\n"
+        f"{today_block}"
     )
 
 
@@ -327,9 +328,7 @@ def format_hourly_briefing(
 ) -> str:
     """Format the hourly accountability notification (no manual date, time, or 'Good Morning' header)."""
     del now  # Manual date/time and 'Good Morning — Hourly Focus' intentionally excluded
-    cache_note = (
-        "\n\n<i>⚠️ Offline cache (Google Docs temporarily unavailable)</i>" if from_cache else ""
-    )
+    cache_note = "\n\n<i>⚠️ Offline cache</i>" if from_cache else ""
 
     if summary.total == 0:
         chosen = push_sentence or pick_hourly_push_sentence(
@@ -339,8 +338,7 @@ def format_hourly_briefing(
         )
         return (
             f"<b>{html.escape(chosen)}</b>\n\n"
-            f"📭 <b>No chores have been added for today yet.</b>\n\n"
-            f"Add today's tasks in your Google Docs file and tap <b>🔄 Refresh</b> below."
+            f"📭 <b>No chores have been added for today yet.</b>"
             f"{cache_note}"
         )
 
@@ -427,18 +425,14 @@ def format_checklist(
         return "\n".join(lines)
 
     if is_checkin:
-        header = (
-            f"🌙 <b>Daily Check-In — {date_long}</b>{cache_note}\n"
-            f"<i>Which of today's chores did you complete? Tap the buttons below to tick them:</i>"
-        )
+        header = f"🌙 <b>Daily Check-In — {date_long}</b>{cache_note}"
     else:
-        header = f"📋 <b>Chores for {date_long}</b>{cache_note}"
+        header = f"📋 <b>{date_long}</b>{cache_note}"
 
     if summary.total == 0:
         return (
             f"{header}\n\n"
-            f"📭 <b>No tasks listed for <code>{format_date_short(summary.task_date)}</code>.</b>\n"
-            f"<i>Add rows under <code>{format_date_short(summary.task_date)}</code> in your Google Sheet and tap Sync.</i>"
+            f"📭 <b>No chores for <code>{format_date_short(summary.task_date)}</code>.</b>"
         )
 
     lines = [
@@ -450,11 +444,33 @@ def format_checklist(
     for idx, task in enumerate(summary.tasks, start=1):
         lines.append(_format_task_line(idx, task, strike_done=True))
 
-    if not is_checkin:
-        lines.append("")
-        lines.append("<i>Tap any task button below to toggle ✅ / ⬜.</i>")
-
     return "\n".join(lines)
+
+
+def format_add_chore_prompt(target_date: date, today: date) -> str:
+    delta = (target_date - today).days
+    if delta == 0:
+        day_label = f"Today ({format_date_short(target_date)})"
+    elif delta == 1:
+        day_label = f"Tomorrow ({format_date_short(target_date)})"
+    else:
+        day_label = f"{target_date.strftime('%a')}, {format_date_short(target_date)}"
+
+    return (
+        f"➕ <b>Add Chore — {day_label}</b>\n\n"
+        f"Type chore below <i>(send multiple lines to add several)</i>:"
+    )
+
+
+def format_sheet_connect_guide(sheet_url: str, *, is_connected: bool) -> str:
+    badge = "🟢 Active" if is_connected else "🟡 Not linked yet"
+    return (
+        f"🔗 <b>2-Way Google Sheet Sync</b> ({badge})\n\n"
+        f"1. Open your <a href=\"{html.escape(sheet_url)}\">Google Sheet</a> → <b>Extensions → Apps Script</b>\n"
+        f"2. Paste <code>apps_script/Code.gs</code> and press <b>Save</b>\n"
+        f"3. <b>Deploy → New deployment → Web app</b> (<i>Execute as: Me</i>, <i>Who has access: Anyone</i>)\n"
+        f"4. Send the <code>https://script.google.com/macros/s/.../exec</code> URL here in chat."
+    )
 
 
 def format_stats(
@@ -470,7 +486,7 @@ def format_stats(
         "📊 <b>Productivity Analytics &amp; Streak</b>",
         "",
         f"🔥 <b>Current Streak:</b> {streak} day{'s' if streak != 1 else ''}",
-        f"✅ <b>All-Time Tracked:</b> {total_done}/{total_tasks} tasks (<b>{overall_pct}%</b>)",
+        f"{ICON_DONE} <b>All-Time Tracked:</b> {total_done}/{total_tasks} tasks (<b>{overall_pct}%</b>)",
         "",
         "📅 <b>Last 7 Days:</b>",
     ]
@@ -547,22 +563,17 @@ def format_settings(
 
 def format_help(checkin_time: str, tz_name: str) -> str:
     return (
-        "📖 <b>Productivity &amp; World News Bot — Help</b>\n\n"
-        "<b>Commands:</b>\n"
-        "• /today — View &amp; tick today's chores from Google Sheets\n"
-        "• /checkin — Open today's interactive check-in checklist\n"
-        "• /news — Open the international World News dashboard\n"
-        "• /day <code>DD.MM</code> — View or tick chores for a specific date (e.g. <code>/day 4.12</code>)\n"
-        "• /stats — View your 7-day analytics &amp; streak\n"
-        "• /sync — Force refresh from Google Sheets right now\n"
-        "• /settings — Configure hourly window, check-in time &amp; snooze\n\n"
-        f"<b>Schedule:</b>\n"
-        f"• ⏰ Every hour from <b>07:00</b> to <b>23:00</b> — sends daily tasks, progress, and an accountability push\n"
-        f"• 🌙 Daily at <b>{html.escape(checkin_time)}</b> (<code>{html.escape(tz_name)}</code>) — "
-        f"interactive checklist to tick everything you completed\n\n"
-        "<b>Google Sheet Format:</b>\n"
-        "Use columns <code>Day</code> (e.g. <code>16.12</code>), <code>Task / Activity</code>, "
-        "<code>Category</code>, and <code>Done</code>."
+        "📖 <b>Quick Reference</b>\n\n"
+        "• /today — Today's chores\n"
+        "• /add <code>chore</code> — Add a chore (or tap <b>➕ Add Chore</b>)\n"
+        "• /checkin — Evening check-in\n"
+        "• /day <code>DD.MM</code> — Chores for a specific date\n"
+        "• /news — World News dashboard\n"
+        "• /stats — 7-day analytics &amp; streak\n"
+        "• /sync — Refresh from Google Sheet\n"
+        "• /connect <code>url</code> — Link 2-way Google Sheet Web App\n"
+        "• /settings — Schedule, snooze &amp; sync settings\n\n"
+        f"⏰ <b>Hourly Push:</b> 07:00–23:00 • 🌙 <b>Check-In:</b> {html.escape(checkin_time)} (<code>{html.escape(tz_name)}</code>)"
     )
 
 
@@ -585,11 +596,8 @@ def format_news_dashboard(*, tz_name: str, language: str) -> str:
     lang_display = lang_labels.get(language.lower(), language.upper())
     return (
         "📰 <b>WORLD NEWS DASHBOARD</b>\n\n"
-        "Read verified international reporting from reputable global newsrooms "
-        "directly inside Telegram — no browser redirects or clutter.\n\n"
         f"🌐 <b>Edition:</b> International ({html.escape(lang_display)})\n"
-        f"🕒 <b>Timezone:</b> <code>{html.escape(tz_name)}</code>\n\n"
-        "Choose a news desk below:"
+        f"🕒 <b>Timezone:</b> <code>{html.escape(tz_name)}</code>"
     )
 
 

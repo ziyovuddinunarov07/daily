@@ -263,12 +263,18 @@ class GoogleSheetClient:
         csv_export_url: str,
         apps_script_url: str | None = None,
         apps_script_secret: str | None = None,
+        *,
+        sheet_id: str = "",
+        sheet_gid: str | None = None,
         cache_ttl_seconds: float = 15.0,
         timeout_seconds: float = 15.0,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.csv_export_url = csv_export_url
-        self.apps_script_url = apps_script_url
-        self.apps_script_secret = apps_script_secret
+        self.apps_script_url = (apps_script_url or "").strip() or None
+        self.apps_script_secret = (apps_script_secret or "").strip() or None
+        self.sheet_id = sheet_id.strip()
+        self.sheet_gid = (sheet_gid or "").strip() or None
         self.cache_ttl_seconds = cache_ttl_seconds
         self.timeout_seconds = timeout_seconds
 
@@ -276,7 +282,29 @@ class GoogleSheetClient:
         self._cached_tasks: list[SheetTask] | None = None
         self._cached_at: float = 0.0
         self._cached_ref_date: date | None = None
-        self._client: httpx.AsyncClient | None = None
+        self._client: httpx.AsyncClient | None = http_client
+        self._owns_client: bool = http_client is None
+
+    @property
+    def has_writeback(self) -> bool:
+        """Return True when 2-way Google Sheet write-back is configured."""
+        return bool(self.apps_script_url)
+
+    def configure_writeback(
+        self,
+        apps_script_url: str | None,
+        apps_script_secret: str | None = None,
+    ) -> None:
+        """Configure or update the Apps Script Web App URL at runtime."""
+        self.apps_script_url = (apps_script_url or "").strip() or None
+        if apps_script_secret is not None:
+            self.apps_script_secret = apps_script_secret.strip() or None
+        self.invalidate_cache()
+
+    def invalidate_cache(self) -> None:
+        """Clear in-memory CSV task cache after mutating Google Sheets."""
+        self._cached_tasks = None
+        self._cached_at = 0.0
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -285,10 +313,11 @@ class GoogleSheetClient:
                 timeout=httpx.Timeout(self.timeout_seconds),
                 headers={"User-Agent": "DailyChoresTelegramBot/1.0"},
             )
+            self._owns_client = True
         return self._client
 
     async def close(self) -> None:
-        if self._client is not None and not self._client.is_closed:
+        if self._owns_client and self._client is not None and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
 
@@ -346,6 +375,53 @@ class GoogleSheetClient:
         assert last_exc is not None
         raise last_exc
 
+    async def _post_writeback(self, payload: dict[str, object]) -> dict[str, object]:
+        """POST an action payload to the Google Apps Script Web App and validate JSON response."""
+        if not self.apps_script_url:
+            return {"ok": False, "error": "not_configured"}
+
+        full_payload: dict[str, object] = {
+            "secret": self.apps_script_secret or "",
+            "sheet_id": self.sheet_id,
+            "sheet_gid": self.sheet_gid or "",
+            **payload,
+        }
+        client = await self._get_client()
+        response = await client.post(self.apps_script_url, json=full_payload)
+        response.raise_for_status()
+
+        content_type = response.headers.get("content-type", "").lower()
+        body_text = response.text.strip()
+        if "text/html" in content_type or body_text[:30].lower().startswith(("<!doctype", "<html")):
+            raise RuntimeError(
+                "Apps Script returned an HTML sign-in page instead of JSON. "
+                "Deploy the Web App with 'Who has access: Anyone'."
+            )
+
+        data = response.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("Apps Script returned unexpected non-object JSON response.")
+        return data
+
+    async def ping_writeback(self) -> tuple[bool, str]:
+        """Verify 2-way write-back connection to Google Sheets."""
+        if not self.apps_script_url:
+            return False, "Apps Script URL is not configured."
+        try:
+            data = await self._post_writeback({"action": "ping"})
+            if data.get("ok") is True:
+                ss_name = str(data.get("spreadsheet") or "Google Sheet").strip()
+                tab_name = str(data.get("sheet") or "").strip()
+                label = f"{ss_name} ({tab_name})" if tab_name else ss_name
+                return True, label
+            err = str(data.get("error") or "unknown_error")
+            if err == "unauthorized":
+                return False, "Secret token mismatch between Code.gs and GOOGLE_APPS_SCRIPT_SECRET."
+            return False, f"Apps Script error: {err}"
+        except Exception as exc:
+            logger.warning("Apps Script ping failed: %s", exc)
+            return False, str(exc)
+
     async def push_task_done(
         self,
         *,
@@ -354,12 +430,12 @@ class GoogleSheetClient:
         title: str,
         done: bool,
     ) -> bool:
-        """Optionally write Done checkbox state back via Google Apps Script webhook."""
+        """Write Done checkbox state back to Google Sheets via Apps Script webhook."""
         if not self.apps_script_url:
             return False
 
-        payload = {
-            "secret": self.apps_script_secret or "",
+        payload: dict[str, object] = {
+            "action": "toggle",
             "row_number": row_number,
             "date": task_date.isoformat(),
             "day_dot": f"{task_date.day}.{task_date.month:02d}",
@@ -367,10 +443,99 @@ class GoogleSheetClient:
             "done": done,
         }
         try:
-            client = await self._get_client()
-            response = await client.post(self.apps_script_url, json=payload)
-            response.raise_for_status()
-            return True
+            data = await self._post_writeback(payload)
+            if data.get("ok") is True:
+                self.invalidate_cache()
+                return True
+            logger.warning(
+                "2-way Google Sheet toggle rejected for '%s' (row %s): %s",
+                title,
+                row_number,
+                data.get("error"),
+            )
+            return False
         except Exception as exc:
             logger.warning("2-way Google Sheet write-back failed (non-fatal): %s", exc)
             return False
+
+    async def push_set_all_done(
+        self,
+        *,
+        task_date: date,
+        tasks: Iterable[tuple[int, str]],
+        done: bool,
+    ) -> bool:
+        """Batch-write Done checkbox state for all tasks on a date in one request."""
+        if not self.apps_script_url:
+            return False
+
+        items = [{"row_number": row_num, "title": title} for row_num, title in tasks]
+        payload: dict[str, object] = {
+            "action": "set_all",
+            "date": task_date.isoformat(),
+            "day_dot": f"{task_date.day}.{task_date.month:02d}",
+            "done": done,
+            "tasks": items,
+        }
+        try:
+            data = await self._post_writeback(payload)
+            if data.get("ok") is True:
+                self.invalidate_cache()
+                return True
+            # Fallback for older deployed Code.gs without 'set_all' action
+            if str(data.get("error", "")).startswith(("unknown_action", "row_not_found")):
+                all_ok = True
+                for row_num, title in tasks:
+                    ok = await self.push_task_done(
+                        row_number=row_num,
+                        task_date=task_date,
+                        title=title,
+                        done=done,
+                    )
+                    all_ok = all_ok and ok
+                return all_ok
+            logger.warning("2-way Google Sheet batch update rejected: %s", data.get("error"))
+            return False
+        except Exception as exc:
+            logger.warning("2-way Google Sheet batch write-back failed (non-fatal): %s", exc)
+            return False
+
+    async def push_add_tasks(
+        self,
+        *,
+        task_date: date,
+        items: Iterable[tuple[str, str]],
+    ) -> list[int] | None:
+        """Add one or more new chores for task_date directly into Google Sheets."""
+        if not self.apps_script_url:
+            return None
+
+        task_payloads = [
+            {"title": title.strip(), "category": category.strip(), "done": False}
+            for title, category in items
+            if title.strip()
+        ]
+        if not task_payloads:
+            return []
+
+        payload: dict[str, object] = {
+            "action": "add_tasks",
+            "date": task_date.isoformat(),
+            "day_dot": f"{task_date.day}.{task_date.month:02d}",
+            "day_short": f"{task_date.day}.{task_date.month:02d}",
+            "tasks": task_payloads,
+        }
+        try:
+            data = await self._post_writeback(payload)
+            if data.get("ok") is True:
+                self.invalidate_cache()
+                raw_rows = data.get("rows")
+                if isinstance(raw_rows, list):
+                    return [int(r) for r in raw_rows]
+                single_row = int(data.get("row") or 0)
+                return [single_row] * len(task_payloads)
+            logger.warning("2-way Google Sheet add_tasks rejected: %s", data.get("error"))
+            return None
+        except Exception as exc:
+            logger.warning("2-way Google Sheet add_tasks failed (non-fatal): %s", exc)
+            return None

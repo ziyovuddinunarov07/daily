@@ -1,4 +1,4 @@
-"""Common commands (/start, /help, /sync) and access/registration middleware."""
+"""Common commands (/start, /help, /sync, /connect) and access/registration middleware."""
 
 from __future__ import annotations
 
@@ -11,16 +11,27 @@ from aiogram import BaseMiddleware, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
-from bot.config import Config
-from bot.formatter import format_help, format_welcome
-from bot.keyboards import main_reply_keyboard, welcome_inline_keyboard
+from bot.config import Config, is_apps_script_url
+from bot.formatter import ICON_DONE, format_help, format_sheet_connect_guide, format_welcome
+from bot.handlers.chores import clear_pending_add
+from bot.keyboards import (
+    BTN_CHECKIN,
+    BTN_NEWS,
+    BTN_SETTINGS,
+    BTN_STATS,
+    BTN_TODAY,
+    main_reply_keyboard,
+    welcome_inline_keyboard,
+)
 from bot.models import DaySummary
-from bot.services import sync_user_day, sync_user_recent_history
+from bot.services import connect_writeback_url, sync_user_day, sync_user_recent_history
 from bot.sheets import GoogleSheetClient
 from bot.storage import Storage
 
 logger = logging.getLogger(__name__)
 router = Router(name="common")
+
+_NON_ADD_MENU_BUTTONS = frozenset({BTN_TODAY, BTN_CHECKIN, BTN_NEWS, BTN_STATS, BTN_SETTINGS})
 
 
 class AccessAndUserMiddleware(BaseMiddleware):
@@ -45,6 +56,11 @@ class AccessAndUserMiddleware(BaseMiddleware):
             if event.from_user:
                 username = event.from_user.username or ""
                 first_name = event.from_user.first_name or ""
+            raw_text = (event.text or "").strip()
+            if raw_text in _NON_ADD_MENU_BUTTONS or (
+                raw_text.startswith("/") and not raw_text.lower().startswith(("/add", "/cancel"))
+            ):
+                clear_pending_add(chat_id)
         elif isinstance(event, CallbackQuery):
             if event.message:
                 chat_id = event.message.chat.id
@@ -85,10 +101,10 @@ async def cmd_start(
     storage: Storage,
     sheets: GoogleSheetClient,
 ) -> None:
+    clear_pending_add(message.chat.id)
     now = datetime.now(config.tz)
     today = now.date()
 
-    # Sync recent days so /stats works immediately on first start
     await sync_user_recent_history(sheets, storage, message.chat.id, today, days=31, force=True)
     sync_res = await sync_user_day(sheets, storage, message.chat.id, today, force=False)
 
@@ -105,6 +121,7 @@ async def cmd_start(
         if user
         else f"{config.checkin_hour:02d}:{config.checkin_minute:02d}"
     )
+    two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
 
     text = format_welcome(
         first_name=message.from_user.first_name if message.from_user else "",
@@ -113,10 +130,10 @@ async def cmd_start(
         checkin_time=checkin_str,
         chat_id=message.chat.id,
         from_cache=sync_res.from_cache,
+        two_way_enabled=two_way_on,
     )
-    # Send persistent reply keyboard first or attach inline keyboard on welcome
     await message.answer(
-        "🟢 <b>Daily Chores Bot Ready</b>",
+        f"{ICON_DONE} <b>Daily Chores Ready</b>",
         reply_markup=main_reply_keyboard(),
     )
     await message.answer(
@@ -156,11 +173,92 @@ async def cmd_sync(
         await message.answer(
             f"🔄 <b>Google Sheet synced!</b>\n"
             f"Today (<code>{today.day}.{today.month:02d}</code>): "
-            f"<b>{summary.completed}/{summary.total}</b> tasks tracked."
+            f"<b>{summary.completed}/{summary.total}</b> completed."
         )
     else:
         await message.answer(
-            f"⚠️ <b>Could not reach Google Sheet right now.</b>\n"
-            f"Using cached tasks ({summary.completed}/{summary.total} today).\n"
-            f"<i>Reason: {html.escape(str(err))}</i>"
+            f"⚠️ <b>Google Sheet unreachable.</b>\n"
+            f"Showing cached tasks ({summary.completed}/{summary.total} today).\n"
+            f"<i>{html.escape(str(err))}</i>"
         )
+
+
+async def _apply_connect_url(
+    message: Message,
+    *,
+    raw_url: str,
+    secret: str | None,
+    sheets: GoogleSheetClient,
+    storage: Storage,
+) -> None:
+    if not is_apps_script_url(raw_url):
+        await message.answer(
+            "❌ Invalid Web App URL.\n"
+            "Expected: <code>https://script.google.com/macros/s/.../exec</code>",
+            disable_web_page_preview=True,
+        )
+        return
+
+    ok, info, flushed = await connect_writeback_url(
+        sheets, storage, message.chat.id, raw_url, secret=secret
+    )
+    if not ok:
+        await message.answer(
+            f"⚠️ <b>Could not connect to Apps Script Web App:</b>\n"
+            f"<i>{html.escape(info)}</i>",
+            disable_web_page_preview=True,
+        )
+        return
+
+    flush_line = f"\n🔄 Synced <b>{flushed}</b> pending update(s) to Sheet." if flushed else ""
+    await message.answer(
+        f"{ICON_DONE} <b>2-Way Google Sheet Sync Active!</b>\n"
+        f"📄 <b>{html.escape(info)}</b>{flush_line}\n"
+        f"Ticks and new chores from Telegram now update your Google Sheet automatically.",
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("connect"))
+async def cmd_connect(
+    message: Message,
+    config: Config,
+    storage: Storage,
+    sheets: GoogleSheetClient,
+) -> None:
+    clear_pending_add(message.chat.id)
+    parts = (message.text or "").strip().split()
+    if len(parts) < 2:
+        two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
+        await message.answer(
+            format_sheet_connect_guide(config.sheet_edit_url, is_connected=two_way_on),
+            disable_web_page_preview=True,
+        )
+        return
+
+    raw_url = parts[1].strip()
+    secret = parts[2].strip() if len(parts) >= 3 else None
+    await _apply_connect_url(
+        message,
+        raw_url=raw_url,
+        secret=secret,
+        sheets=sheets,
+        storage=storage,
+    )
+
+
+@router.message(lambda m: bool(m.text) and is_apps_script_url(m.text))
+async def on_apps_script_url_pasted(
+    message: Message,
+    storage: Storage,
+    sheets: GoogleSheetClient,
+) -> None:
+    """Allow pasting the deployed Google Apps Script Web App URL directly into chat."""
+    clear_pending_add(message.chat.id)
+    await _apply_connect_url(
+        message,
+        raw_url=(message.text or "").strip(),
+        secret=None,
+        sheets=sheets,
+        storage=storage,
+    )

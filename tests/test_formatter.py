@@ -6,7 +6,10 @@ from zoneinfo import ZoneInfo
 
 from bot.formatter import (
     ACCOUNTABILITY_SENTENCES,
+    ICON_DONE,
+    ICON_PENDING,
     extract_hourly_push_sentence,
+    format_add_chore_prompt,
     format_checklist,
     format_hourly_briefing,
     format_stats,
@@ -16,7 +19,14 @@ from bot.formatter import (
     reset_in_memory_push_history,
     task_action_icon,
 )
-from bot.keyboards import ChoreCb, checklist_keyboard, hourly_briefing_keyboard
+from bot.keyboards import (
+    BTN_ADD,
+    ChoreCb,
+    add_chore_keyboard,
+    checklist_keyboard,
+    hourly_briefing_keyboard,
+    main_reply_keyboard,
+)
 from bot.models import ChoreTask, DaySummary
 
 
@@ -120,17 +130,30 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         self.assertNotIn("17 December 2026", text)
         self.assertNotIn("17.12", text)
 
-        # New visual structure & progress indicators (without horizontal divider bars)
+        # New visual structure & progress indicators (without horizontal divider bars or old ⬜/✅ icons)
         self.assertNotIn("━", text)
+        self.assertNotIn("⬜", text)
+        self.assertNotIn("✅", text)
         self.assertIn("📊 <b>DAILY PROGRESS</b>", text)
-        self.assertEqual(hourly_progress_squares(2, 7), "🟩🟩🟩⬜️⬜️⬜️⬜️⬜️⬜️⬜️")
-        self.assertIn("🟩🟩🟩⬜️⬜️⬜️⬜️⬜️⬜️⬜️", text)
+        self.assertEqual(hourly_progress_squares(2, 7), "🟩🟩🟩▫️▫️▫️▫️▫️▫️▫️")
+        self.assertIn("🟩🟩🟩▫️▫️▫️▫️▫️▫️▫️", text)
         self.assertIn("<b>29% COMPLETED (2/7)</b>", text)
         self.assertIn("🎯 <b>YOUR TASKS — 5 REMAINING</b>", text)
-        self.assertIn("1. ✅ Read MBA book — 10 pages", text)
-        self.assertIn("2. ✅ Typing lesson — make a one-day plan", text)
-        self.assertIn("3. ⬜️ <b>Watch 2 lessons from P9 Premium</b>", text)
+        self.assertIn(f"1. {ICON_DONE} Read MBA book — 10 pages", text)
+        self.assertIn(f"2. {ICON_DONE} Typing lesson — make a one-day plan", text)
+        self.assertIn(f"3. {ICON_PENDING} <b>Watch 2 lessons from P9 Premium</b>", text)
         self.assertIn("💪 <b>Complete your tasks. No excuses.</b>", text)
+
+        # Checklist views must NOT include verbose instructional clutter or old ⬜/✅ icons
+        today_checklist = format_checklist(summary, is_checkin=False)
+        checkin_checklist = format_checklist(summary, is_checkin=True)
+        for rendered_list in (today_checklist, checkin_checklist):
+            self.assertNotIn("Tap any task button below", rendered_list)
+            self.assertNotIn("Which of today's chores did you complete", rendered_list)
+            self.assertNotIn("⬜", rendered_list)
+            self.assertNotIn("✅", rendered_list)
+            self.assertIn(f"1. {ICON_DONE}", rendered_list)
+            self.assertIn(f"3. {ICON_PENDING}", rendered_list)
 
         # Empty-day hourly notification also must NOT contain date/time or divider lines
         empty_summary = DaySummary(d, total=0, completed=0, pending=0, tasks=[])
@@ -152,16 +175,27 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         self.assertIn("🔥 <b>Excellent work! You kept your promises to yourself.</b>", done_text)
         self.assertIn("<b>100% COMPLETED (7/7)</b>", done_text)
 
-        # Required 4 action buttons on hourly notification
+        # Action buttons on hourly notification include Check Tasks & Add Chore
         doc_url = "https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit?usp=sharing"
         kb = hourly_briefing_keyboard(d, has_tasks=True, sheet_url=doc_url)
         labels = [btn.text for row in kb.inline_keyboard for btn in row]
         self.assertEqual(
             labels,
-            ["✅ Tick / Check Off", "🔄 Refresh", "🔕 Snooze 2h", "📄 Open Google Docs"],
+            [f"{ICON_DONE} Check Tasks", "➕ Add Chore", "🔄 Refresh", "🔕 Snooze 2h", "📄 Sheet"],
         )
-        open_btn = kb.inline_keyboard[1][1]
+        open_btn = kb.inline_keyboard[1][2]
         self.assertEqual(open_btn.url, doc_url)
+
+        # Main reply keyboard has Add Chore button; Add Chore inline keyboard stays under 64 bytes
+        main_labels = [btn.text for row in main_reply_keyboard().keyboard for btn in row]
+        self.assertIn(BTN_ADD, main_labels)
+        prompt_text = format_add_chore_prompt(d, d)
+        self.assertIn("Add Chore", prompt_text)
+        add_kb = add_chore_keyboard(d, d)
+        for row in add_kb.inline_keyboard:
+            for btn in row:
+                if btn.callback_data:
+                    self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
         # Expanded task picker keyboard stays under 64 bytes per callback
         picker_kb = hourly_briefing_keyboard(

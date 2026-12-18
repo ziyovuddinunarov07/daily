@@ -66,15 +66,17 @@ def build_bot_session(config: Config) -> AiohttpSession:
 
 async def register_bot_commands(bot: Bot) -> None:
     commands = [
-        BotCommand(command="start", description="Open welcome dashboard & sync sheet"),
-        BotCommand(command="today", description="View & tick today's chores"),
-        BotCommand(command="checkin", description="Open today's 23:30 check-in checklist"),
-        BotCommand(command="news", description="Read international world news briefings"),
-        BotCommand(command="stats", description="View 7-day analytics & streak"),
-        BotCommand(command="day", description="View chores for a specific date (e.g. /day 4.12)"),
-        BotCommand(command="sync", description="Force sync from Google Sheets now"),
-        BotCommand(command="settings", description="Configure hourly window, check-in & snooze"),
-        BotCommand(command="help", description="Show commands and sheet format"),
+        BotCommand(command="start", description="Dashboard & sheet status"),
+        BotCommand(command="today", description="Today's chores"),
+        BotCommand(command="add", description="Add a new chore"),
+        BotCommand(command="checkin", description="Evening check-in"),
+        BotCommand(command="news", description="World news briefings"),
+        BotCommand(command="stats", description="7-day stats & streak"),
+        BotCommand(command="day", description="Chores for date (e.g. /day 18.12)"),
+        BotCommand(command="sync", description="Sync with Google Sheet"),
+        BotCommand(command="connect", description="Connect 2-way Google Sheet URL"),
+        BotCommand(command="settings", description="Schedule, snooze & sheet sync"),
+        BotCommand(command="help", description="Quick commands guide"),
     ]
     await bot.set_my_commands(commands)
 
@@ -99,10 +101,14 @@ async def run_bot(config: Config | None = None) -> None:
             )
             logger.info("Pre-registered allowed chat_id=%s for scheduled alerts", allowed_id)
 
+    saved_script_url = cfg.apps_script_url or storage.get_app_setting("apps_script_url")
+    saved_script_secret = cfg.apps_script_secret or storage.get_app_setting("apps_script_secret")
     sheets = GoogleSheetClient(
         csv_export_url=cfg.csv_export_url,
-        apps_script_url=cfg.apps_script_url,
-        apps_script_secret=cfg.apps_script_secret,
+        apps_script_url=saved_script_url,
+        apps_script_secret=saved_script_secret,
+        sheet_id=cfg.sheet_id,
+        sheet_gid=cfg.sheet_gid,
     )
     news_service = NewsService(
         api_key=cfg.news_api_key,

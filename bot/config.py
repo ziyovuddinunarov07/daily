@@ -16,6 +16,9 @@ _SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
 _DOC_ID_RE = re.compile(r"/document/d/([a-zA-Z0-9-_]+)")
 _RAW_ID_RE = re.compile(r"^[a-zA-Z0-9-_]{20,}$")
 _GID_RE = re.compile(r"[?&#]gid=(\d+)")
+_APPS_SCRIPT_URL_RE = re.compile(
+    r"^https://script\.google(?:usercontent)?\.com/macros/s/[A-Za-z0-9_-]+/(?:exec|dev)(?:\?.*)?$"
+)
 _PLACEHOLDER_KEYS = {
     "your_new_api_key_here",
     "your_api_key",
@@ -61,6 +64,35 @@ def extract_sheet_id_and_gid(sheet_url_or_id: str, explicit_gid: str = "") -> tu
     """Extract Google Spreadsheet/Doc ID and optional tab GID from a share URL or ID."""
     doc_id, gid, _ = extract_document_source(sheet_url_or_id, explicit_gid)
     return doc_id, gid
+
+
+def is_apps_script_url(url: str) -> bool:
+    """Return True if url looks like a valid deployed Google Apps Script Web App endpoint."""
+    return bool(_APPS_SCRIPT_URL_RE.match(url.strip()))
+
+
+def persist_env_var(key: str, value: str, env_path: Path | None = None) -> bool:
+    """Best-effort update of a key=value line inside .env for local persistence."""
+    target = env_path or (BASE_DIR / ".env")
+    if not target.exists():
+        return False
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+        prefix = f"{key}="
+        replaced = False
+        new_lines: list[str] = []
+        for line in lines:
+            if line.strip().startswith(prefix) or re.match(rf"^\s*{re.escape(key)}\s*=", line):
+                new_lines.append(f"{key}={value}")
+                replaced = True
+            else:
+                new_lines.append(line)
+        if not replaced:
+            new_lines.append(f"{key}={value}")
+        target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
 
 
 def parse_time_hhmm(raw: str, *, setting_name: str = "TIME") -> tuple[int, int]:

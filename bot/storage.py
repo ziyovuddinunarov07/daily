@@ -93,6 +93,12 @@ class Storage:
 
                 CREATE INDEX IF NOT EXISTS idx_accountability_chat_date
                     ON accountability_history(chat_id, used_date, id);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             version_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -259,12 +265,16 @@ class Storage:
 
         with self._conn:
             existing_rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE chat_id = ? AND task_date = ? ORDER BY sheet_row ASC, id ASC",
+                """
+                SELECT * FROM tasks
+                WHERE chat_id = ? AND task_date = ?
+                ORDER BY CASE WHEN sheet_row > 0 THEN 0 ELSE 1 END ASC, sheet_row ASC, id ASC
+                """,
                 (chat_id, date_str),
             ).fetchall()
             existing = [self._row_to_task(r) for r in existing_rows]
 
-            by_row = {t.sheet_row: t for t in existing}
+            by_row = {t.sheet_row: t for t in existing if t.sheet_row > 0}
             matched_ids: set[int] = set()
 
             # Build normalized title pool for fallback matching if rows shifted
@@ -356,9 +366,9 @@ class Storage:
                         ),
                     )
 
-            # Soft-deactivate rows cleared from the sheet
+            # Soft-deactivate rows cleared from the sheet (preserve unsynced local chores with sheet_row == 0)
             for item in existing:
-                if item.id not in matched_ids and item.is_active:
+                if item.id not in matched_ids and item.is_active and item.sheet_row > 0:
                     self._conn.execute(
                         "UPDATE tasks SET is_active = 0, updated_at = ? WHERE id = ?",
                         (now, item.id),
@@ -371,7 +381,7 @@ class Storage:
             """
             SELECT * FROM tasks
             WHERE chat_id = ? AND task_date = ? AND is_active = 1
-            ORDER BY sheet_row ASC, id ASC
+            ORDER BY CASE WHEN sheet_row > 0 THEN 0 ELSE 1 END ASC, sheet_row ASC, id ASC
             """,
             (chat_id, task_date.isoformat()),
         ).fetchall()
@@ -420,6 +430,159 @@ class Storage:
                 (int(done), self._now_iso(), chat_id, task_date.isoformat()),
             )
         return self.get_day_tasks(chat_id, task_date)
+
+    def add_task(
+        self,
+        chat_id: int,
+        task_date: date,
+        title: str,
+        category: str = "",
+        *,
+        sheet_row: int = 0,
+        done: bool = False,
+    ) -> ChoreTask:
+        """Create a new chore in SQLite (with sheet_row > 0 if already written to Google Sheets)."""
+        now = self._now_iso()
+        cleaned_title = title.strip()
+        cleaned_cat = category.strip()
+        sheet_done_val = int(done) if sheet_row > 0 else 0
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO tasks (
+                    chat_id, task_date, sheet_row, title, category,
+                    done, sheet_done, is_active, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    chat_id,
+                    task_date.isoformat(),
+                    sheet_row,
+                    cleaned_title,
+                    cleaned_cat,
+                    int(done),
+                    sheet_done_val,
+                    now,
+                ),
+            )
+            task_id = int(cursor.lastrowid or 0)
+        created = self.get_task(chat_id, task_id)
+        assert created is not None
+        return created
+
+    def mark_task_sheet_synced(
+        self,
+        chat_id: int,
+        task_id: int,
+        *,
+        done: bool,
+        sheet_row: int | None = None,
+    ) -> None:
+        """Record that a task's checkbox (and optional row number) is now synced in Google Sheets."""
+        now = self._now_iso()
+        with self._conn:
+            if sheet_row is not None and sheet_row > 0:
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET sheet_done = ?, sheet_row = ?, updated_at = ?
+                    WHERE id = ? AND chat_id = ?
+                    """,
+                    (int(done), sheet_row, now, task_id, chat_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET sheet_done = ?, updated_at = ?
+                    WHERE id = ? AND chat_id = ?
+                    """,
+                    (int(done), now, task_id, chat_id),
+                )
+
+    def mark_day_tasks_sheet_synced(
+        self, chat_id: int, task_date: date, *, done: bool
+    ) -> None:
+        """Record that all sheet-backed tasks for task_date now match done in Google Sheets."""
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE tasks
+                SET sheet_done = ?, updated_at = ?
+                WHERE chat_id = ? AND task_date = ? AND is_active = 1 AND sheet_row > 0
+                """,
+                (int(done), self._now_iso(), chat_id, task_date.isoformat()),
+            )
+
+    def list_unsynced_local_tasks(
+        self, chat_id: int, task_date: date | None = None
+    ) -> list[ChoreTask]:
+        """Return active Telegram-added tasks (sheet_row == 0) not yet written to Google Sheets."""
+        if task_date is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE chat_id = ? AND task_date = ? AND is_active = 1 AND sheet_row = 0
+                ORDER BY id ASC
+                """,
+                (chat_id, task_date.isoformat()),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE chat_id = ? AND is_active = 1 AND sheet_row = 0
+                ORDER BY task_date ASC, id ASC
+                """,
+                (chat_id,),
+            ).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    def list_pending_tick_sync_tasks(
+        self, chat_id: int, task_date: date | None = None
+    ) -> list[ChoreTask]:
+        """Return sheet-backed tasks whose Telegram done state differs from sheet_done."""
+        if task_date is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE chat_id = ? AND task_date = ? AND is_active = 1
+                  AND sheet_row > 0 AND done != sheet_done
+                ORDER BY sheet_row ASC, id ASC
+                """,
+                (chat_id, task_date.isoformat()),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE chat_id = ? AND is_active = 1 AND sheet_row > 0 AND done != sheet_done
+                ORDER BY task_date ASC, sheet_row ASC, id ASC
+                """,
+                (chat_id,),
+            ).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    def get_app_setting(self, key: str) -> str | None:
+        """Retrieve a persisted bot-level setting (e.g. runtime Apps Script URL)."""
+        row = self._conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_app_setting(self, key: str, value: str) -> None:
+        """Persist a bot-level setting in SQLite."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, self._now_iso()),
+            )
 
     def was_notified(self, chat_id: int, notif_type: str, slot_key: str) -> bool:
         row = self._conn.execute(

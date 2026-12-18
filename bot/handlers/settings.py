@@ -10,7 +10,7 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
 from bot.config import Config
-from bot.formatter import format_settings
+from bot.formatter import format_settings, format_sheet_connect_guide
 from bot.keyboards import BTN_SETTINGS, SettingsCb, settings_keyboard
 from bot.services import sync_user_day
 from bot.sheets import GoogleSheetClient
@@ -45,18 +45,32 @@ def _next_preset(current: tuple[int, int], presets: list[tuple[int, int]]) -> tu
 
 @router.message(Command("settings"))
 @router.message(F.text == BTN_SETTINGS)
-async def cmd_settings(message: Message, config: Config, storage: Storage) -> None:
+async def cmd_settings(
+    message: Message,
+    config: Config,
+    storage: Storage,
+    sheets: GoogleSheetClient | None = None,
+) -> None:
     user = storage.get_user(message.chat.id)
     if user is None:
         return
     now = datetime.now(config.tz)
+    two_way_on = bool(
+        (sheets is not None and getattr(sheets, "has_writeback", False))
+        or config.apps_script_url
+    )
     text = format_settings(
         user,
         tz_name=config.timezone_name,
         now=now,
-        two_way_enabled=bool(config.apps_script_url),
+        two_way_enabled=two_way_on,
     )
-    markup = settings_keyboard(user, now=now, sheet_url=config.sheet_edit_url)
+    markup = settings_keyboard(
+        user,
+        now=now,
+        sheet_url=config.sheet_edit_url,
+        two_way_enabled=two_way_on,
+    )
     await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
@@ -81,6 +95,15 @@ async def on_settings_callback(
     now = datetime.now(config.tz)
     act = callback_data.act
     toast = ""
+
+    if act == "link":
+        two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
+        await callback.message.answer(
+            format_sheet_connect_guide(config.sheet_edit_url, is_connected=two_way_on),
+            disable_web_page_preview=True,
+        )
+        await callback.answer()
+        return
 
     if act == "hr":
         user = storage.update_user_settings(chat_id, hourly_enabled=not user.hourly_enabled)
@@ -126,13 +149,19 @@ async def on_settings_callback(
             else f"🔄 Synced ({len(sync_res.tasks)} tasks today)"
         )
 
+    two_way_on = bool(getattr(sheets, "has_writeback", False) or config.apps_script_url)
     text = format_settings(
         user,
         tz_name=config.timezone_name,
         now=now,
-        two_way_enabled=bool(config.apps_script_url),
+        two_way_enabled=two_way_on,
     )
-    markup = settings_keyboard(user, now=now, sheet_url=config.sheet_edit_url)
+    markup = settings_keyboard(
+        user,
+        now=now,
+        sheet_url=config.sheet_edit_url,
+        two_way_enabled=two_way_on,
+    )
     try:
         await callback.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
     except TelegramBadRequest as exc:

@@ -3,9 +3,10 @@
 A Telegram assistant (`@dailyroutezzbot`) connected to your **Google Sheets** daily planner.
 
 ## Key Features
-- **Live Google Docs / Sheets Sync**: Reads your daily chores directly (`Day`, `Task / Activity`, `Category`, `Done`, or Google Docs daily headings) with automatic retries and SQLite cache fallback.
+- **2-Way Google Sheets Sync**: Reads your daily chores directly (`Day`, `Task / Activity`, `Category`, `Done`) and writes checkbox ticks (`🟢` / `🔸`) and newly added chores back to Google Sheets automatically via Apps Script.
+- **➕ Quick Add Chore**: Add one or multiple chores for today, tomorrow, or any date right from Telegram (`➕ Add Chore` button or `/add`), synced straight into your Google Sheet with a real tickable checkbox.
 - **Hourly Accountability Push (`07:00 – 23:00`)**: Sends your daily tasks and progress every hour from `07:00` through `23:00` (`Asia/Tashkent`) with 64 non-repeating tough-love accountability sentences, a 10-block visual progress bar, interactive task checking, 2-hour snooze, and automatic quiet mode as soon as 100% of today's tasks are completed.
-- **23:30 Daily Check-In**: Sends an interactive checklist at `23:30` (`Asia/Tashkent` by default) so you can tap buttons (`⬜` ↔ `✅`) to tick off everything you accomplished that day, plus sleep/wake recovery if your PC slept past `23:30`.
+- **23:30 Daily Check-In**: Sends a clean interactive checklist at `23:30` (`Asia/Tashkent` by default) so you can tap buttons (`🔸` ↔ `🟢`) to mark everything you accomplished that day, plus sleep/wake recovery if your PC slept past `23:30`.
 - **📰 International World News Dashboard**: Read verified international news (`Breaking News`, `Latest News`, `Top World News`, `Economy & Finance`, `Business & Markets`, `Wars & Conflicts`, `Politics & Government`, `Sports`, `Technology & AI`, `Science & Innovation`) with 3–5 sentence summaries, `Asia/Tashkent` publication timestamps, pagination, and SQLite caching directly inside Telegram — zero external browser redirects.
 - **Smart State Preservation**: Ticks made in Telegram persist across sheet syncs while still picking up manual checkbox changes you make in Google Sheets.
 - **Analytics & Streaks**: `/stats` displays your current productive streak, 7-day completion breakdown, and category performance.
@@ -28,12 +29,14 @@ A Telegram assistant (`@dailyroutezzbot`) connected to your **Google Sheets** da
 |---|---|
 | `/start` | Welcome dashboard, live sheet status, and preview buttons |
 | `/today` | View & tick today's chores interactively |
+| `/add` | Add one or multiple chores (e.g. `/add Read MBA book` or `/add 19.12 Call mentor`) |
 | `/checkin` | Open the interactive daily check-in checklist |
 | `/news` | Open the in-Telegram World News dashboard |
-| `/day 4.12` | Inspect or tick chores for any specific date |
+| `/day 18.12` | Inspect, tick, or add chores for any specific date |
 | `/stats` | 7-day history, category breakdown, and streak |
 | `/sync` | Force refresh from Google Sheets |
-| `/settings` | Tune schedule window, check-in time, empty-day alerts, and snooze |
+| `/connect` | Link your Google Apps Script Web App URL for 2-way Google Sheet write-back |
+| `/settings` | Tune schedule window, check-in time, 2-way sheet sync, and snooze |
 | `/help` | Quick reference guide |
 
 ## World News Setup (World News API + Built-in RSS Fallback)
@@ -56,11 +59,12 @@ Run from PowerShell inside this folder:
 Start-ScheduledTask -TaskName "DailyChoresTelegramBot"
 ```
 
-## Optional: 2-Way Sync (Tick in Telegram → Updates Google Sheet)
-Reading from your Google Sheet works out of the box with no Google credentials. If you also want tapping `✅` in Telegram to check the `Done` box inside Google Sheets:
+## 2-Way Sync Setup (Tick & Add Chores in Telegram → Updates Google Sheet Automatically)
+Reading from your Google Sheet works out of the box. To let Telegram **tick checkboxes** and **add new chores** directly inside your Google Sheet:
 1. Open your Google Sheet → **Extensions → Apps Script**.
-2. Paste `apps_script/Code.gs`, set `SECRET_TOKEN`, and deploy as a **Web app** (*Execute as: Me*, *Who has access: Anyone*).
-3. Set `GOOGLE_APPS_SCRIPT_URL` and `GOOGLE_APPS_SCRIPT_SECRET` in `.env` and restart the bot.
+2. Replace the editor code with `apps_script/Code.gs` and press **Save**.
+3. Click **Deploy → New deployment → Web app** (*Execute as: Me*, *Who has access: Anyone*) and copy the `https://script.google.com/macros/s/.../exec` URL.
+4. **Paste that Web App URL directly into your Telegram bot chat** (or set `GOOGLE_APPS_SCRIPT_URL=` in `.env` / Render Environment Variables).
 
 ## Deploying on Render (Web Service)
 When deployed as a Render **Web Service**, Render sets `PORT` automatically and expects an open HTTP port. The bot detects `PORT` and starts a lightweight health-check server on `0.0.0.0:$PORT` (`/`, `/health`, `/healthz`) alongside Telegram polling.
