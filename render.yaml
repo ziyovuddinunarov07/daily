@@ -10,7 +10,7 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: GOOGLE_SHEET_URL
-        sync: false
+        value: "https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit?usp=sharing"
       - key: GOOGLE_SHEET_GID
         value: "1001"
       - key: GOOGLE_SERVICE_ACCOUNT_JSON
@@ -33,13 +33,3 @@ services:
         sync: false
       - key: GOOGLE_APPS_SCRIPT_SECRET
         sync: false
-      - key: NEWS_API_KEY
-        sync: false
-      - key: NEWS_PROVIDER
-        value: worldnews
-      - key: NEWS_LANGUAGE
-        value: en
-      - key: NEWS_ARTICLES_PER_PAGE
-        value: "5"
-      - key: NEWS_CACHE_MINUTES
-        value: "15"

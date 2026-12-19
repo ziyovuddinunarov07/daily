@@ -114,9 +114,6 @@ function resolveSpreadsheetAndSheet(body, fromBotRequest) {
         break;
       }
     }
-  } else if (fromBotRequest && hasGidKey) {
-    // When bot GOOGLE_SHEET_GID is blank, Google CSV export reads the first tab (index 0)
-    sheet = allSheets[0] || null;
   }
 
   if (!sheet && DEFAULT_SHEET_GID !== null) {
@@ -127,13 +124,42 @@ function resolveSpreadsheetAndSheet(body, fromBotRequest) {
       }
     }
   }
+
   if (!sheet) {
-    sheet = ss.getSheetByName(DEFAULT_SHEET_NAME) || allSheets[0];
+    sheet = ss.getSheetByName(DEFAULT_SHEET_NAME) || findChoresTabByHeader(allSheets);
+  }
+  if (!sheet && fromBotRequest) {
+    sheet = allSheets[0] || null;
+  }
+  if (!sheet) {
+    sheet = allSheets[0] || null;
   }
   if (!sheet) {
     throw new Error("Spreadsheet contains no worksheet tabs.");
   }
   return { ss: ss, sheet: sheet };
+}
+
+function findChoresTabByHeader(allSheets) {
+  for (let i = 0; i < allSheets.length; i++) {
+    const candidate = allSheets[i];
+    if (candidate.getLastRow() < 1) {
+      continue;
+    }
+    const maxCols = Math.min(8, Math.max(1, candidate.getLastColumn()));
+    const headers = candidate.getRange(1, 1, 1, maxCols).getDisplayValues()[0];
+    const hasDay = findCol(headers, ["day", "date"], 0, []) > 0;
+    const hasTask = findCol(
+      headers,
+      ["task / activity", "task", "activity", "chore", "todo"],
+      0,
+      []
+    ) > 0;
+    if (hasDay && hasTask) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function detectColumns(sheet) {

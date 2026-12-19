@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-from bot.config import clean_apps_script_url
+from bot.config import clean_apps_script_url, validate_apps_script_url
 from bot.models import SheetTask
 
 logger = logging.getLogger(__name__)
@@ -584,6 +584,12 @@ def _describe_http_error(exc: Exception, *, service_account_email: str | None = 
             return "Permission denied by Google Sheets (HTTP 403). Confirm Editor access on the spreadsheet."
         if status == 404:
             return "Google Sheet not found (HTTP 404). Check GOOGLE_SHEET_URL and GOOGLE_SHEET_GID."
+        if status == 405:
+            return (
+                "HTTP 405 Method Not Allowed: GOOGLE_SHEET_URL takes the spreadsheet link, while "
+                "GOOGLE_APPS_SCRIPT_URL requires the deployed Apps Script Web App URL "
+                "(https://script.google.com/macros/s/.../exec)."
+            )
         if status == 429:
             return "Google Sheets API rate limit reached (HTTP 429). Please retry in a few seconds."
         if api_msg:
@@ -847,6 +853,12 @@ class GoogleSheetClient:
         """POST an action payload to the Google Apps Script Web App and validate JSON response."""
         if not self.apps_script_url:
             return {"ok": False, "error": "not_configured"}
+        try:
+            validated_url = validate_apps_script_url(self.apps_script_url)
+        except ValueError as exc:
+            raise SheetSyncError(str(exc)) from exc
+        if not validated_url:
+            return {"ok": False, "error": "not_configured"}
 
         full_payload: dict[str, object] = {
             "secret": self.apps_script_secret or "",
@@ -855,7 +867,7 @@ class GoogleSheetClient:
             **payload,
         }
         client = await self._get_client()
-        response = await client.post(self.apps_script_url, json=full_payload)
+        response = await client.post(validated_url, json=full_payload)
         response.raise_for_status()
 
         content_type = response.headers.get("content-type", "").lower()
@@ -890,6 +902,16 @@ class GoogleSheetClient:
         try:
             data = await self._post_writeback({"action": "ping"})
             if data.get("ok") is True:
+                remote_gid = data.get("sheet_gid")
+                if (
+                    self.sheet_gid is None
+                    and remote_gid is not None
+                    and str(remote_gid).strip().isdigit()
+                ):
+                    self.sheet_gid = str(remote_gid).strip()
+                    if "format=csv" in self.csv_export_url and "gid=" not in self.csv_export_url:
+                        self.csv_export_url = f"{self.csv_export_url}&gid={self.sheet_gid}"
+                        self.invalidate_cache()
                 ss_name = str(data.get("spreadsheet") or "Google Sheet").strip()
                 tab_name = str(data.get("sheet") or "").strip()
                 label = f"{ss_name} ({tab_name})" if tab_name else ss_name

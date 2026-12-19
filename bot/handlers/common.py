@@ -12,16 +12,18 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from bot.config import (
+    APPS_SCRIPT_URL_PREFIX,
+    APPS_SCRIPT_URL_SUFFIX,
     Config,
     clean_apps_script_url,
     is_apps_script_url,
+    is_google_spreadsheet_url,
     is_render_environment,
 )
 from bot.formatter import ICON_DONE, format_help, format_sheet_connect_guide, format_welcome
-from bot.handlers.chores import clear_pending_add
+from bot.handlers.chores import clear_pending_add, has_pending_add_session
 from bot.keyboards import (
     BTN_CHECKIN,
-    BTN_NEWS,
     BTN_SETTINGS,
     BTN_STATS,
     BTN_TODAY,
@@ -36,7 +38,7 @@ from bot.storage import Storage
 logger = logging.getLogger(__name__)
 router = Router(name="common")
 
-_NON_ADD_MENU_BUTTONS = frozenset({BTN_TODAY, BTN_CHECKIN, BTN_NEWS, BTN_STATS, BTN_SETTINGS})
+_NON_ADD_MENU_BUTTONS = frozenset({BTN_TODAY, BTN_CHECKIN, BTN_STATS, BTN_SETTINGS})
 
 
 class AccessAndUserMiddleware(BaseMiddleware):
@@ -188,6 +190,17 @@ async def cmd_sync(
         )
 
 
+def _format_spreadsheet_url_mistake_message() -> str:
+    return (
+        "❌ <b>That is a Google Spreadsheet link, not an Apps Script Web App URL.</b>\n\n"
+        "• <code>GOOGLE_SHEET_URL</code> takes the spreadsheet link "
+        "(<code>https://docs.google.com/spreadsheets/d/.../edit</code>).\n"
+        "• <code>GOOGLE_APPS_SCRIPT_URL</code> (and <code>/connect</code>) requires the deployed "
+        "Apps Script Web App URL:\n"
+        "<code>https://script.google.com/macros/s/.../exec</code>"
+    )
+
+
 async def _apply_connect_url(
     message: Message,
     *,
@@ -198,10 +211,18 @@ async def _apply_connect_url(
     config: Config | None = None,
 ) -> None:
     cleaned_url = clean_apps_script_url(raw_url) or raw_url.strip()
+    if is_google_spreadsheet_url(cleaned_url):
+        await message.answer(
+            _format_spreadsheet_url_mistake_message(),
+            disable_web_page_preview=True,
+        )
+        return
     if not is_apps_script_url(cleaned_url):
         await message.answer(
-            "❌ Invalid Web App URL.\n"
-            "Expected: <code>https://script.google.com/macros/s/.../exec</code>",
+            "❌ <b>Invalid Apps Script Web App URL.</b>\n\n"
+            f"<code>GOOGLE_APPS_SCRIPT_URL</code> must start with "
+            f"<code>{APPS_SCRIPT_URL_PREFIX}</code> and end with <code>{APPS_SCRIPT_URL_SUFFIX}</code>.\n"
+            "Example: <code>https://script.google.com/macros/s/.../exec</code>",
             disable_web_page_preview=True,
         )
         return
@@ -295,4 +316,18 @@ async def on_apps_script_url_pasted(
         sheets=sheets,
         storage=storage,
         config=config,
+    )
+
+
+@router.message(
+    lambda m: bool(m.text)
+    and not m.text.strip().startswith("/")
+    and not has_pending_add_session(m.chat.id)
+    and is_google_spreadsheet_url(m.text)
+)
+async def on_spreadsheet_url_pasted(message: Message) -> None:
+    """Guide the user if they paste a docs.google.com/spreadsheets/... URL instead of an Apps Script /exec URL."""
+    await message.answer(
+        _format_spreadsheet_url_mistake_message(),
+        disable_web_page_preview=True,
     )

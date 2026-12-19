@@ -11,6 +11,7 @@ from bot.formatter import (
     extract_hourly_push_sentence,
     format_add_chore_prompt,
     format_checklist,
+    format_help,
     format_hourly_briefing,
     format_stats,
     hourly_progress_squares,
@@ -21,6 +22,10 @@ from bot.formatter import (
 )
 from bot.keyboards import (
     BTN_ADD,
+    BTN_CHECKIN,
+    BTN_SETTINGS,
+    BTN_STATS,
+    BTN_TODAY,
     ChoreCb,
     add_chore_date_picker_keyboard,
     add_chore_input_keyboard,
@@ -28,6 +33,7 @@ from bot.keyboards import (
     checklist_keyboard,
     hourly_briefing_keyboard,
     main_reply_keyboard,
+    welcome_inline_keyboard,
 )
 from bot.models import ChoreTask, DaySummary
 
@@ -188,9 +194,19 @@ class FormatterAndKeyboardTests(unittest.TestCase):
         open_btn = kb.inline_keyboard[1][2]
         self.assertEqual(open_btn.url, doc_url)
 
-        # Main reply keyboard has Add Chore button; Add Chore inline keyboard stays under 64 bytes
+        # Main reply keyboard keeps exact 5 core buttons and has NO News button
         main_labels = [btn.text for row in main_reply_keyboard().keyboard for btn in row]
-        self.assertIn(BTN_ADD, main_labels)
+        self.assertEqual(
+            main_labels,
+            [BTN_TODAY, BTN_ADD, BTN_CHECKIN, BTN_STATS, BTN_SETTINGS],
+        )
+        self.assertTrue(all("News" not in lbl for lbl in main_labels))
+
+        welcome_labels = [
+            btn.text for row in welcome_inline_keyboard(d, doc_url).inline_keyboard for btn in row
+        ]
+        self.assertTrue(all("News" not in lbl for lbl in welcome_labels))
+        self.assertNotIn("/news", format_help("23:30", "Asia/Tashkent"))
         prompt_text = format_add_chore_prompt(d, d)
         self.assertIn("Add Chore", prompt_text)
         add_kb = add_chore_keyboard(d, d)

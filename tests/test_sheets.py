@@ -234,6 +234,58 @@ class SheetTwoWayWritebackTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await html_http.aclose()
 
+        # Verify misconfigured spreadsheet URL in apps_script_url is blocked before sending POST (preventing HTTP 405)
+        never_called = False
+
+        def fail_if_called(req: httpx.Request) -> httpx.Response:
+            nonlocal never_called
+            never_called = True
+            return httpx.Response(405)
+
+        misconfigured_http = httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called))
+        misconfigured_client = GoogleSheetClient(
+            csv_export_url="https://docs.google.com/spreadsheets/d/test_id/export?format=csv",
+            apps_script_url="https://docs.google.com/spreadsheets/d/test_id/edit?usp=sharing",
+            http_client=misconfigured_http,
+        )
+        try:
+            ok_mis, reason_mis = await misconfigured_client.ping_writeback()
+            self.assertFalse(ok_mis)
+            self.assertFalse(never_called)
+            self.assertIn("GOOGLE_SHEET_URL", reason_mis)
+            self.assertIn("GOOGLE_APPS_SCRIPT_URL", reason_mis)
+        finally:
+            await misconfigured_http.aclose()
+
+        # Verify ping_writeback auto-adopts sheet_gid onto csv_export_url when sheet_gid was omitted
+        gid_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "spreadsheet": "Daily Planner",
+                        "sheet": "December",
+                        "sheet_gid": 1001,
+                    },
+                )
+            )
+        )
+        gid_client = GoogleSheetClient(
+            csv_export_url="https://docs.google.com/spreadsheets/d/test_id/export?format=csv",
+            apps_script_url="https://script.google.com/macros/s/abc123/exec",
+            sheet_id="test_id",
+            sheet_gid=None,
+            http_client=gid_http,
+        )
+        try:
+            ok_gid, _ = await gid_client.ping_writeback()
+            self.assertTrue(ok_gid)
+            self.assertEqual(gid_client.sheet_gid, "1001")
+            self.assertIn("gid=1001", gid_client.csv_export_url)
+        finally:
+            await gid_http.aclose()
+
     async def test_service_account_sheets_api_v4_sync_batch_and_placeholder_plus_chronological_insert(self) -> None:
         import base64
         import json

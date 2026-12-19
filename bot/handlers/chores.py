@@ -28,7 +28,6 @@ from bot.formatter import (
 from bot.keyboards import (
     BTN_ADD,
     BTN_CHECKIN,
-    BTN_NEWS,
     BTN_SETTINGS,
     BTN_STATS,
     BTN_TODAY,
@@ -56,7 +55,7 @@ logger = logging.getLogger(__name__)
 router = Router(name="chores")
 
 _MENU_BUTTON_TEXTS = frozenset(
-    {BTN_TODAY, BTN_ADD, BTN_CHECKIN, BTN_NEWS, BTN_STATS, BTN_SETTINGS}
+    {BTN_TODAY, BTN_ADD, BTN_CHECKIN, BTN_STATS, BTN_SETTINGS}
 )
 
 

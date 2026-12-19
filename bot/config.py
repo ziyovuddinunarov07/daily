@@ -18,18 +18,11 @@ _SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
 _DOC_ID_RE = re.compile(r"/document/d/([a-zA-Z0-9-_]+)")
 _RAW_ID_RE = re.compile(r"^[a-zA-Z0-9-_]{20,}$")
 _GID_RE = re.compile(r"[?&#]gid=(\d+)")
+APPS_SCRIPT_URL_PREFIX = "https://script.google.com/macros/s/"
+APPS_SCRIPT_URL_SUFFIX = "/exec"
 _APPS_SCRIPT_URL_RE = re.compile(
-    r"^https://script\.google(?:usercontent)?\.com/(?:(?:a/[^/]+/)?macros/s|a/macros/[^/]+/s)/[A-Za-z0-9_-]+/(?:exec|dev)(?:\?.*)?$"
+    r"^https://script\.google\.com/macros/s/[A-Za-z0-9_-]+/exec$"
 )
-_PLACEHOLDER_KEYS = {
-    "your_new_api_key_here",
-    "your_api_key",
-    "your_api_key_here",
-    "your_world_news_api_key_here",
-    "paste_your_key_here",
-    "changeme",
-    "replace_me",
-}
 
 
 def extract_document_source(
@@ -76,10 +69,48 @@ def clean_apps_script_url(raw: str | None) -> str | None:
     return cleaned or None
 
 
-def is_apps_script_url(url: str) -> bool:
-    """Return True if url looks like a valid deployed Google Apps Script Web App endpoint."""
+def is_google_spreadsheet_url(raw: str | None) -> bool:
+    """Return True if raw looks like a Google Sheets link mistakenly used for Apps Script."""
+    cleaned = clean_apps_script_url(raw)
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    return "docs.google.com/spreadsheets" in lowered or "/spreadsheets/d/" in lowered
+
+
+def is_apps_script_url(url: str | None) -> bool:
+    """Return True if url starts with https://script.google.com/macros/s/ and ends with /exec."""
     cleaned = clean_apps_script_url(url)
-    return bool(cleaned and _APPS_SCRIPT_URL_RE.match(cleaned))
+    if not cleaned:
+        return False
+    return (
+        cleaned.startswith(APPS_SCRIPT_URL_PREFIX)
+        and cleaned.endswith(APPS_SCRIPT_URL_SUFFIX)
+        and bool(_APPS_SCRIPT_URL_RE.match(cleaned))
+    )
+
+
+def validate_apps_script_url(
+    raw: str | None,
+    *,
+    setting_name: str = "GOOGLE_APPS_SCRIPT_URL",
+) -> str | None:
+    """Validate optional Apps Script Web App URL, raising ValueError with clear guidance if invalid."""
+    cleaned = clean_apps_script_url(raw)
+    if not cleaned:
+        return None
+    if is_google_spreadsheet_url(cleaned):
+        raise ValueError(
+            f"Invalid {setting_name}: a Google Sheets link (docs.google.com/spreadsheets/...) was entered. "
+            f"GOOGLE_SHEET_URL takes the spreadsheet link, while {setting_name} requires the deployed "
+            "Apps Script Web App URL (https://script.google.com/macros/s/.../exec)."
+        )
+    if not is_apps_script_url(cleaned):
+        raise ValueError(
+            f"Invalid {setting_name}: must start with '{APPS_SCRIPT_URL_PREFIX}' and end with "
+            f"'{APPS_SCRIPT_URL_SUFFIX}' (e.g. https://script.google.com/macros/s/.../exec)."
+        )
+    return cleaned
 
 
 def is_render_environment() -> bool:
@@ -290,11 +321,6 @@ class Config:
     service_account_info: dict[str, str] | None = None
     health_host: str = "0.0.0.0"
     health_port: int | None = None
-    news_api_key: str | None = None
-    news_provider: str = "worldnews"
-    news_language: str = "en"
-    news_articles_per_page: int = 5
-    news_cache_minutes: int = 15
     doc_kind: str = "spreadsheet"
     reminder_start_hour: int = 7
     reminder_start_minute: int = 0
@@ -379,7 +405,7 @@ def load_config(env_path: Path | None = None) -> Config:
     allowed_chat_ids = _parse_chat_ids(os.getenv("ALLOWED_CHAT_IDS"))
     telegram_proxy = os.getenv("TELEGRAM_PROXY", "").strip() or None
     force_ipv4 = _parse_bool(os.getenv("FORCE_IPV4"), default=True)
-    apps_script_url = clean_apps_script_url(
+    apps_script_url = validate_apps_script_url(
         os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip()
         or os.getenv("APPS_SCRIPT_URL", "").strip()
         or os.getenv("APPS_SCRIPT_WEBAPP_URL", "").strip()
@@ -392,36 +418,6 @@ def load_config(env_path: Path | None = None) -> Config:
     log_level = (os.getenv("LOG_LEVEL", "INFO").strip() or "INFO").upper()
     health_host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
     health_port = _parse_optional_port(os.getenv("PORT"))
-
-    raw_news_key = (
-        os.getenv("NEWS_API_KEY", "").strip()
-        or os.getenv("WORLD_NEWS_API_KEY", "").strip()
-    )
-    news_api_key = (
-        None
-        if (not raw_news_key or raw_news_key.lower() in _PLACEHOLDER_KEYS)
-        else raw_news_key
-    )
-    news_provider = (os.getenv("NEWS_PROVIDER", "worldnews").strip() or "worldnews").lower()
-    if news_provider not in {"worldnews", "gnews", "newsdata", "rss"}:
-        raise ValueError(
-            f"Invalid NEWS_PROVIDER '{news_provider}'. Expected 'worldnews', 'gnews', 'newsdata', or 'rss'."
-        )
-    news_language = (os.getenv("NEWS_LANGUAGE", "en").strip() or "en").lower()
-    news_articles_per_page = _parse_bounded_int(
-        os.getenv("NEWS_ARTICLES_PER_PAGE"),
-        name="NEWS_ARTICLES_PER_PAGE",
-        default=5,
-        minimum=1,
-        maximum=10,
-    )
-    news_cache_minutes = _parse_bounded_int(
-        os.getenv("NEWS_CACHE_MINUTES"),
-        name="NEWS_CACHE_MINUTES",
-        default=15,
-        minimum=1,
-        maximum=180,
-    )
 
     default_edit_url = (
         f"https://docs.google.com/document/d/{sheet_id}/edit"
@@ -448,11 +444,6 @@ def load_config(env_path: Path | None = None) -> Config:
         service_account_info=service_account_info,
         health_host=health_host,
         health_port=health_port,
-        news_api_key=news_api_key,
-        news_provider=news_provider,
-        news_language=news_language,
-        news_articles_per_page=news_articles_per_page,
-        news_cache_minutes=news_cache_minutes,
         doc_kind=doc_kind,
         reminder_start_hour=reminder_start_hour,
         reminder_start_minute=reminder_start_minute,

@@ -12,9 +12,9 @@ import httpx
 
 from bot.config import (
     BASE_DIR,
-    clean_apps_script_url,
     is_render_environment,
     persist_env_var,
+    validate_apps_script_url,
 )
 from bot.models import ChoreTask, SyncResult
 from bot.sheets import GoogleSheetClient
@@ -526,7 +526,13 @@ async def connect_writeback_url(
     render_http_client: httpx.AsyncClient | None = None,
 ) -> tuple[bool, str, int]:
     """Validate and persist a Google Apps Script Web App URL, then flush pending tasks."""
-    cleaned_url = clean_apps_script_url(url) or url.strip()
+    try:
+        validated_url = validate_apps_script_url(url)
+    except ValueError as exc:
+        return False, str(exc), 0
+    if not validated_url:
+        return False, "GOOGLE_APPS_SCRIPT_URL cannot be empty.", 0
+    cleaned_url = validated_url
     cleaned_secret = secret.strip() if secret is not None else None
     prev_url = getattr(sheets, "apps_script_url", None)
     prev_secret = getattr(sheets, "apps_script_secret", None)

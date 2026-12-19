@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import html
-import math
 import random
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
-from bot.models import ChoreTask, DaySummary, NewsArticle, NewsFeedResult, UserSettings
-from bot.news import NEWS_CATEGORIES
+from bot.models import ChoreTask, DaySummary, UserSettings
 
 if TYPE_CHECKING:
     from bot.storage import Storage
@@ -595,131 +592,9 @@ def format_help(checkin_time: str, tz_name: str) -> str:
         "• /add <code>chore</code> — Add a chore (or tap <b>➕ Add Chore</b>)\n"
         "• /checkin — Evening check-in\n"
         "• /day <code>DD.MM</code> — Chores for a specific date\n"
-        "• /news — World News dashboard\n"
         "• /stats — 7-day analytics &amp; streak\n"
         "• /sync — Refresh from Google Sheet\n"
         "• /connect <code>url</code> — Link 2-way Google Sheet Web App\n"
         "• /settings — Schedule, snooze &amp; sync settings\n\n"
         f"⏰ <b>Hourly Push:</b> 07:00–23:00 • 🌙 <b>Check-In:</b> {html.escape(checkin_time)} (<code>{html.escape(tz_name)}</code>)"
     )
-
-
-def _format_tz_timestamp(dt: datetime, tz: ZoneInfo) -> str:
-    local_dt = dt.astimezone(tz)
-    offset = local_dt.utcoffset()
-    if offset is not None:
-        total_minutes = int(offset.total_seconds() // 60)
-        sign = "+" if total_minutes >= 0 else "-"
-        abs_min = abs(total_minutes)
-        hours, mins = divmod(abs_min, 60)
-        tz_badge = f"UTC{sign}{hours}" if mins == 0 else f"UTC{sign}{hours}:{mins:02d}"
-    else:
-        tz_badge = "UTC"
-    return f"{local_dt.strftime('%d %b %Y, %H:%M')} ({tz_badge})"
-
-
-def format_news_dashboard(*, tz_name: str, language: str) -> str:
-    lang_labels = {"en": "English", "ru": "Русский", "uz": "O'zbek"}
-    lang_display = lang_labels.get(language.lower(), language.upper())
-    return (
-        "📰 <b>WORLD NEWS DASHBOARD</b>\n\n"
-        f"🌐 <b>Edition:</b> International ({html.escape(lang_display)})\n"
-        f"🕒 <b>Timezone:</b> <code>{html.escape(tz_name)}</code>"
-    )
-
-
-def format_news_feed(
-    feed: NewsFeedResult,
-    *,
-    page: int,
-    per_page: int,
-    tz: ZoneInfo,
-    tz_name: str,
-) -> tuple[str, int, int, list[NewsArticle]]:
-    """Format a paginated News category screen. Returns (html_text, clamped_page, total_pages, page_articles)."""
-    spec = NEWS_CATEGORIES.get(feed.category_key)
-    header_title = spec.header_title if spec else "🌍 WORLD NEWS"
-
-    header_block = f"📰 <b>WORLD NEWS</b>\n\n<b>{html.escape(header_title)}</b>"
-
-    if not feed.articles:
-        if feed.error_kind == "missing_key":
-            body = (
-                "🔑 <b>News API Key Required</b>\n\n"
-                "To activate live international news, add your free World News API key "
-                "to your environment configuration:\n"
-                "<code>NEWS_API_KEY=your_api_key</code>\n\n"
-                "After saving <code>.env</code> and restarting the bot, tap <b>🔄 Refresh News</b> below."
-            )
-        elif feed.error_kind == "invalid_key":
-            body = (
-                "⚠️ <b>News API Authentication Error</b>\n\n"
-                "Your configured <code>NEWS_API_KEY</code> was rejected by the provider. "
-                "Please double-check the key in <code>.env</code>, restart, and tap <b>🔄 Refresh News</b>."
-            )
-        elif feed.error_kind == "rate_limit":
-            body = (
-                "⏳ <b>API Quota Reached</b>\n\n"
-                "The daily news API request allowance has been reached for today. "
-                "Please try again after the quota resets (00:00 UTC)."
-            )
-        elif feed.error_kind == "api_error":
-            safe_reason = html.escape(
-                feed.error_message or "The news service is temporarily unavailable."
-            )
-            body = (
-                "⚠️ <b>News Service Temporarily Unavailable</b>\n\n"
-                f"{safe_reason}\n\n"
-                "Tap <b>🔄 Refresh News</b> below to try again."
-            )
-        else:
-            body = "📭 No news is available right now. Please try again later."
-
-        return f"{header_block}\n\n{body}", 1, 1, []
-
-    safe_per_page = max(1, per_page)
-    total_pages = max(1, math.ceil(len(feed.articles) / safe_per_page))
-    clamped_page = max(1, min(page, total_pages))
-    start_idx = (clamped_page - 1) * safe_per_page
-    page_items = feed.articles[start_idx : start_idx + safe_per_page]
-
-    meta_parts = [f"Page {clamped_page}/{total_pages}"]
-    meta_parts.append(html.escape(tz_name))
-    lines: list[str] = [
-        "📰 <b>WORLD NEWS</b>",
-        "",
-        f"<b>{html.escape(header_title)}</b>  •  <i>{' • '.join(meta_parts)}</i>",
-    ]
-
-    if feed.stale_cache and feed.error_kind == "rate_limit":
-        lines.append("<i>ℹ️ Daily API limit reached — showing recently cached stories.</i>")
-    elif feed.stale_cache:
-        lines.append("<i>ℹ️ Live feed temporarily unreachable — showing cached stories.</i>")
-
-    # Budget summary length dynamically so 5 articles always stay well below Telegram's 4096-char limit
-    summary_budget = 460 if safe_per_page <= 5 else max(240, 2200 // safe_per_page)
-
-    for offset, article in enumerate(page_items, start=start_idx + 1):
-        headline = html.escape(article.title.strip())
-        cat_text = html.escape(article.category_label)
-        pub_str = html.escape(_format_tz_timestamp(article.published_at, tz))
-        source_text = html.escape(article.source)
-
-        raw_sum = article.summary.strip()
-        if len(raw_sum) > summary_budget:
-            clipped = raw_sum[:summary_budget].rsplit(" ", 1)[0].rstrip(".,;:")
-            raw_sum = clipped + "."
-        summary_text = html.escape(raw_sum)
-
-        lines.extend(
-            [
-                "",
-                f"{offset}. 📰 <b>{headline}</b>",
-                f"🌍 <b>Category:</b> {cat_text}",
-                f"📅 <b>Published:</b> {pub_str}",
-                f"📰 <b>Source:</b> {source_text}",
-                f"📝 <b>Summary:</b>\n{summary_text}",
-            ]
-        )
-
-    return "\n".join(lines), clamped_page, total_pages, page_items

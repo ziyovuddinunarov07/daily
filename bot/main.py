@@ -18,10 +18,9 @@ from aiogram.types import BotCommand
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot.config import BASE_DIR, Config, is_render_environment, load_config
+from bot.config import BASE_DIR, Config, is_apps_script_url, is_render_environment, load_config
 from bot.handlers import AccessAndUserMiddleware, setup_routers
 from bot.health import HealthServer
-from bot.news import NewsService
 from bot.scheduler import ChoreScheduler
 from bot.sheets import GoogleSheetClient
 from bot.storage import Storage
@@ -70,7 +69,6 @@ async def register_bot_commands(bot: Bot) -> None:
         BotCommand(command="today", description="Today's chores"),
         BotCommand(command="add", description="Add a new chore"),
         BotCommand(command="checkin", description="Evening check-in"),
-        BotCommand(command="news", description="World news briefings"),
         BotCommand(command="stats", description="7-day stats & streak"),
         BotCommand(command="day", description="Chores for date (e.g. /day 18.12)"),
         BotCommand(command="sync", description="Sync with Google Sheet"),
@@ -108,7 +106,14 @@ async def run_bot(config: Config | None = None) -> None:
     if cfg.apps_script_secret:
         storage.set_app_setting("apps_script_secret", cfg.apps_script_secret)
 
-    saved_script_url = cfg.apps_script_url or storage.get_app_setting("apps_script_url")
+    stored_script_url = storage.get_app_setting("apps_script_url")
+    if stored_script_url and not is_apps_script_url(stored_script_url):
+        logger.warning(
+            "Ignoring invalid stored apps_script_url in SQLite; expected https://script.google.com/macros/s/.../exec"
+        )
+        stored_script_url = None
+
+    saved_script_url = cfg.apps_script_url or stored_script_url
     saved_script_secret = cfg.apps_script_secret or storage.get_app_setting("apps_script_secret")
     sheets = GoogleSheetClient(
         csv_export_url=cfg.csv_export_url,
@@ -122,13 +127,6 @@ async def run_bot(config: Config | None = None) -> None:
         logger.info("2-way Google Sheets sync active via GOOGLE_SERVICE_ACCOUNT_JSON")
     elif saved_script_url:
         logger.info("2-way Google Sheets sync active via Apps Script Web App URL")
-    news_service = NewsService(
-        api_key=cfg.news_api_key,
-        storage=storage,
-        provider=cfg.news_provider,
-        language=cfg.news_language,
-        cache_minutes=cfg.news_cache_minutes,
-    )
     session = build_bot_session(cfg)
     bot = Bot(
         token=cfg.bot_token,
@@ -167,14 +165,12 @@ async def run_bot(config: Config | None = None) -> None:
             config=cfg,
             storage=storage,
             sheets=sheets,
-            news=news_service,
             allowed_updates=dp.resolve_used_update_types(),
         )
     finally:
         await scheduler.stop()
         if health_server is not None:
             await health_server.stop()
-        await news_service.close()
         await sheets.close()
         await bot.session.close()
         storage.close()

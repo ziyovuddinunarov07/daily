@@ -22,7 +22,15 @@ from bot.handlers.chores import (
     on_notify_callback,
     on_pending_add_chore_text,
 )
-from bot.handlers.common import cmd_connect, cmd_help, cmd_start, on_apps_script_url_pasted
+from bot.handlers import setup_routers
+from bot.handlers.common import (
+    cmd_connect,
+    cmd_help,
+    cmd_start,
+    on_apps_script_url_pasted,
+    on_spreadsheet_url_pasted,
+)
+from bot.main import register_bot_commands
 from bot.handlers.settings import cmd_settings
 from bot.keyboards import ChoreCb, NotifyCb, hourly_briefing_keyboard
 from bot.models import DaySummary, SheetTask
@@ -411,8 +419,33 @@ class ChoreHandlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(healed.done)
         self.assertFalse(healed.sheet_done)
 
-        # 9. /connect and paste Apps Script URL still work cleanly
+        # 9. /connect rejects spreadsheet URLs and non-/exec URLs with clear instructions, and connects valid /exec URLs
         offline_sheets = _FakeSheets([], writeback=False)
+        bad_sheet_connect = _FakeMessage(
+            chat_id=888,
+            text=f"/connect {self.doc_url}",
+        )
+        await cmd_connect(bad_sheet_connect, self.config, self.storage, offline_sheets)  # type: ignore[arg-type]
+        bad_sheet_reply = bad_sheet_connect.answered[-1]["text"]
+        self.assertIn("GOOGLE_SHEET_URL", bad_sheet_reply)
+        self.assertIn("GOOGLE_APPS_SCRIPT_URL", bad_sheet_reply)
+        self.assertIn("https://script.google.com/macros/s/.../exec", bad_sheet_reply)
+        self.assertFalse(offline_sheets.has_writeback)
+
+        bad_dev_connect = _FakeMessage(
+            chat_id=888,
+            text="/connect https://script.google.com/macros/s/AKfycbxTestWebhookUrl12345/dev",
+        )
+        await cmd_connect(bad_dev_connect, self.config, self.storage, offline_sheets)  # type: ignore[arg-type]
+        self.assertIn("https://script.google.com/macros/s/", bad_dev_connect.answered[-1]["text"])
+        self.assertIn("/exec", bad_dev_connect.answered[-1]["text"])
+        self.assertFalse(offline_sheets.has_writeback)
+
+        pasted_sheet_msg = _FakeMessage(chat_id=888, text=self.doc_url)
+        await on_spreadsheet_url_pasted(pasted_sheet_msg)  # type: ignore[arg-type]
+        self.assertIn("GOOGLE_SHEET_URL", pasted_sheet_msg.answered[-1]["text"])
+        self.assertIn("GOOGLE_APPS_SCRIPT_URL", pasted_sheet_msg.answered[-1]["text"])
+
         url_msg = _FakeMessage(
             chat_id=888,
             text="https://script.google.com/macros/s/AKfycbxTestWebhookUrl12345/exec",
@@ -422,6 +455,20 @@ class ChoreHandlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         guide_msg = _FakeMessage(chat_id=888, text="/connect")
         await cmd_connect(guide_msg, self.config, self.storage, offline_sheets)  # type: ignore[arg-type]
         self.assertIn("2-Way Google Sheet Sync", guide_msg.answered[-1]["text"])
+
+        # 10. News router and /news bot command are completely removed
+        root_router = setup_routers()
+        sub_router_names = [r.name for r in root_router.sub_routers]
+        self.assertEqual(sub_router_names, ["common", "chores", "settings"])
+
+        captured_cmds = []
+
+        class _CmdBot:
+            async def set_my_commands(self, cmds) -> None:
+                captured_cmds.extend(cmds)
+
+        await register_bot_commands(_CmdBot())  # type: ignore[arg-type]
+        self.assertNotIn("news", [c.command for c in captured_cmds])
 
     async def test_render_environment_apps_script_persistence_and_restart_survival(self) -> None:
         import json
