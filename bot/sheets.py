@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
+from bot.config import clean_apps_script_url
 from bot.models import SheetTask
 
 logger = logging.getLogger(__name__)
@@ -610,7 +611,7 @@ class GoogleSheetClient:
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.csv_export_url = csv_export_url
-        self.apps_script_url = (apps_script_url or "").strip() or None
+        self.apps_script_url = clean_apps_script_url(apps_script_url)
         self.apps_script_secret = (apps_script_secret or "").strip() or None
         self.sheet_id = sheet_id.strip()
         self.sheet_gid = (sheet_gid or "").strip() or None
@@ -651,7 +652,7 @@ class GoogleSheetClient:
         apps_script_secret: str | None = None,
     ) -> None:
         """Configure or update the Apps Script Web App URL at runtime."""
-        self.apps_script_url = (apps_script_url or "").strip() or None
+        self.apps_script_url = clean_apps_script_url(apps_script_url)
         if apps_script_secret is not None:
             self.apps_script_secret = apps_script_secret.strip() or None
         self.invalidate_cache()
@@ -1167,7 +1168,17 @@ class GoogleSheetClient:
             if data.get("ok") is True:
                 self.invalidate_cache()
                 self.last_error = None
-                return True, {}, None
+                raw_map = data.get("row_map")
+                parsed_map = (
+                    {
+                        int(k): int(v)
+                        for k, v in raw_map.items()
+                        if str(k).isdigit() and str(v).isdigit()
+                    }
+                    if isinstance(raw_map, dict)
+                    else {}
+                )
+                return True, parsed_map, None
             if str(data.get("error", "")).startswith(("unknown_action", "row_not_found")):
                 all_ok = True
                 for row_num, title in task_items:

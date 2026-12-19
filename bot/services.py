@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import date, timedelta
+from urllib.parse import quote
 
-from bot.config import BASE_DIR, persist_env_var
+import httpx
+
+from bot.config import (
+    BASE_DIR,
+    clean_apps_script_url,
+    is_render_environment,
+    persist_env_var,
+)
 from bot.models import ChoreTask, SyncResult
 from bot.sheets import GoogleSheetClient
 from bot.storage import Storage
 
 logger = logging.getLogger(__name__)
+
+_RENDER_API_BASE = "https://api.render.com/v1"
 
 _LEADING_BULLET_RE = re.compile(
     r"^(?:[-*•▪‣➕🔸🔶🟢⚪🔹]|\d+[.)])\s*(?:\[[xX✓✔✅ ]\]\s*)?"
@@ -444,19 +455,83 @@ async def add_chores_and_sync_back(
     return created, (err is None and len(created) > 0)
 
 
+async def persist_render_env_vars(
+    apps_script_url: str,
+    apps_script_secret: str | None = None,
+    *,
+    api_key: str | None = None,
+    service_id: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str | None]:
+    """Persist GOOGLE_APPS_SCRIPT_URL (and optional secret) to Render Environment Variables via Render API."""
+    resolved_key = (
+        api_key if api_key is not None else os.getenv("RENDER_API_KEY", "")
+    ).strip()
+    resolved_service = (
+        service_id if service_id is not None else os.getenv("RENDER_SERVICE_ID", "")
+    ).strip()
+    if not resolved_key or not resolved_service:
+        return False, None
+
+    updates: list[tuple[str, str]] = [("GOOGLE_APPS_SCRIPT_URL", apps_script_url)]
+    if apps_script_secret is not None:
+        updates.append(("GOOGLE_APPS_SCRIPT_SECRET", apps_script_secret))
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(10.0))
+    headers = {
+        "Authorization": f"Bearer {resolved_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    try:
+        for env_key, env_val in updates:
+            endpoint = (
+                f"{_RENDER_API_BASE}/services/{quote(resolved_service, safe='')}"
+                f"/env-vars/{quote(env_key, safe='')}"
+            )
+            resp = await client.put(endpoint, headers=headers, json={"value": env_val})
+            if resp.status_code >= 400:
+                detail = resp.text[:160].strip()
+                err_msg = f"Render API HTTP {resp.status_code}" + (
+                    f": {detail}" if detail else ""
+                )
+                logger.warning(
+                    "Failed to auto-persist %s to Render service %s (%s)",
+                    env_key,
+                    resolved_service,
+                    err_msg,
+                )
+                return False, err_msg
+        logger.info(
+            "Persisted GOOGLE_APPS_SCRIPT_URL to Render service %s environment variables",
+            resolved_service,
+        )
+        return True, None
+    except Exception as exc:
+        logger.warning("Render API env-var update failed: %s", exc)
+        return False, str(exc)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 async def connect_writeback_url(
     sheets: GoogleSheetClient,
     storage: Storage,
     chat_id: int,
     url: str,
     secret: str | None = None,
+    *,
+    render_http_client: httpx.AsyncClient | None = None,
 ) -> tuple[bool, str, int]:
     """Validate and persist a Google Apps Script Web App URL, then flush pending tasks."""
-    cleaned_url = url.strip()
+    cleaned_url = clean_apps_script_url(url) or url.strip()
+    cleaned_secret = secret.strip() if secret is not None else None
     prev_url = getattr(sheets, "apps_script_url", None)
     prev_secret = getattr(sheets, "apps_script_secret", None)
 
-    sheets.configure_writeback(cleaned_url, secret)
+    sheets.configure_writeback(cleaned_url, cleaned_secret)
     ok, info = await sheets.ping_writeback()
     if not ok:
         sheets.configure_writeback(prev_url, prev_secret)
@@ -465,11 +540,34 @@ async def connect_writeback_url(
     storage.set_app_setting("apps_script_url", cleaned_url)
     is_workspace_db = storage.db_path.resolve().is_relative_to(BASE_DIR.resolve())
     if is_workspace_db:
-        persist_env_var("GOOGLE_APPS_SCRIPT_URL", cleaned_url)
-    if secret is not None:
-        storage.set_app_setting("apps_script_secret", secret.strip())
+        os.environ["GOOGLE_APPS_SCRIPT_URL"] = cleaned_url
+        persist_env_var(
+            "GOOGLE_APPS_SCRIPT_URL",
+            cleaned_url,
+            create_if_missing=not is_render_environment(),
+        )
+    if cleaned_secret is not None:
+        storage.set_app_setting("apps_script_secret", cleaned_secret)
         if is_workspace_db:
-            persist_env_var("GOOGLE_APPS_SCRIPT_SECRET", secret.strip())
+            os.environ["GOOGLE_APPS_SCRIPT_SECRET"] = cleaned_secret
+            persist_env_var(
+                "GOOGLE_APPS_SCRIPT_SECRET",
+                cleaned_secret,
+                create_if_missing=not is_render_environment(),
+            )
+
+    already_render_synced = (
+        storage.get_app_setting("apps_script_render_env_synced") == cleaned_url
+        and cleaned_secret is None
+    )
+    if not already_render_synced or render_http_client is not None:
+        render_saved, _ = await persist_render_env_vars(
+            cleaned_url,
+            cleaned_secret,
+            http_client=render_http_client,
+        )
+        if render_saved:
+            storage.set_app_setting("apps_script_render_env_synced", cleaned_url)
 
     flushed = await flush_pending_to_sheet(sheets, storage, chat_id, include_ticks=True)
     return True, info, flushed

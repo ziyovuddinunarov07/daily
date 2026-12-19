@@ -19,7 +19,7 @@ _DOC_ID_RE = re.compile(r"/document/d/([a-zA-Z0-9-_]+)")
 _RAW_ID_RE = re.compile(r"^[a-zA-Z0-9-_]{20,}$")
 _GID_RE = re.compile(r"[?&#]gid=(\d+)")
 _APPS_SCRIPT_URL_RE = re.compile(
-    r"^https://script\.google(?:usercontent)?\.com/macros/s/[A-Za-z0-9_-]+/(?:exec|dev)(?:\?.*)?$"
+    r"^https://script\.google(?:usercontent)?\.com/(?:(?:a/[^/]+/)?macros/s|a/macros/[^/]+/s)/[A-Za-z0-9_-]+/(?:exec|dev)(?:\?.*)?$"
 )
 _PLACEHOLDER_KEYS = {
     "your_new_api_key_here",
@@ -68,16 +68,46 @@ def extract_sheet_id_and_gid(sheet_url_or_id: str, explicit_gid: str = "") -> tu
     return doc_id, gid
 
 
+def clean_apps_script_url(raw: str | None) -> str | None:
+    """Normalize an Apps Script Web App URL by stripping whitespace and surrounding quotes."""
+    if raw is None:
+        return None
+    cleaned = raw.strip().strip('"').strip("'").strip()
+    return cleaned or None
+
+
 def is_apps_script_url(url: str) -> bool:
     """Return True if url looks like a valid deployed Google Apps Script Web App endpoint."""
-    return bool(_APPS_SCRIPT_URL_RE.match(url.strip()))
+    cleaned = clean_apps_script_url(url)
+    return bool(cleaned and _APPS_SCRIPT_URL_RE.match(cleaned))
 
 
-def persist_env_var(key: str, value: str, env_path: Path | None = None) -> bool:
+def is_render_environment() -> bool:
+    """Return True when running inside a Render service container."""
+    return bool(
+        os.getenv("RENDER", "").strip().lower() in {"1", "true", "yes"}
+        or os.getenv("RENDER_SERVICE_ID", "").strip()
+    )
+
+
+def persist_env_var(
+    key: str,
+    value: str,
+    env_path: Path | None = None,
+    *,
+    create_if_missing: bool = False,
+) -> bool:
     """Best-effort update of a key=value line inside .env for local persistence."""
     target = env_path or (BASE_DIR / ".env")
     if not target.exists():
-        return False
+        if not create_if_missing:
+            return False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"{key}={value}\n", encoding="utf-8")
+            return True
+        except OSError:
+            return False
     try:
         lines = target.read_text(encoding="utf-8").splitlines()
         prefix = f"{key}="
@@ -349,8 +379,16 @@ def load_config(env_path: Path | None = None) -> Config:
     allowed_chat_ids = _parse_chat_ids(os.getenv("ALLOWED_CHAT_IDS"))
     telegram_proxy = os.getenv("TELEGRAM_PROXY", "").strip() or None
     force_ipv4 = _parse_bool(os.getenv("FORCE_IPV4"), default=True)
-    apps_script_url = os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip() or None
-    apps_script_secret = os.getenv("GOOGLE_APPS_SCRIPT_SECRET", "").strip() or None
+    apps_script_url = clean_apps_script_url(
+        os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip()
+        or os.getenv("APPS_SCRIPT_URL", "").strip()
+        or os.getenv("APPS_SCRIPT_WEBAPP_URL", "").strip()
+    )
+    apps_script_secret = (
+        os.getenv("GOOGLE_APPS_SCRIPT_SECRET", "").strip()
+        or os.getenv("APPS_SCRIPT_SECRET", "").strip()
+        or None
+    )
     log_level = (os.getenv("LOG_LEVEL", "INFO").strip() or "INFO").upper()
     health_host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
     health_port = _parse_optional_port(os.getenv("PORT"))

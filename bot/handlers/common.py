@@ -11,7 +11,12 @@ from aiogram import BaseMiddleware, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
-from bot.config import Config, is_apps_script_url
+from bot.config import (
+    Config,
+    clean_apps_script_url,
+    is_apps_script_url,
+    is_render_environment,
+)
 from bot.formatter import ICON_DONE, format_help, format_sheet_connect_guide, format_welcome
 from bot.handlers.chores import clear_pending_add
 from bot.keyboards import (
@@ -190,8 +195,10 @@ async def _apply_connect_url(
     secret: str | None,
     sheets: GoogleSheetClient,
     storage: Storage,
+    config: Config | None = None,
 ) -> None:
-    if not is_apps_script_url(raw_url):
+    cleaned_url = clean_apps_script_url(raw_url) or raw_url.strip()
+    if not is_apps_script_url(cleaned_url):
         await message.answer(
             "❌ Invalid Web App URL.\n"
             "Expected: <code>https://script.google.com/macros/s/.../exec</code>",
@@ -200,7 +207,7 @@ async def _apply_connect_url(
         return
 
     ok, info, flushed = await connect_writeback_url(
-        sheets, storage, message.chat.id, raw_url, secret=secret
+        sheets, storage, message.chat.id, cleaned_url, secret=secret
     )
     if not ok:
         await message.answer(
@@ -211,10 +218,29 @@ async def _apply_connect_url(
         return
 
     flush_line = f"\n🔄 Synced <b>{flushed}</b> pending update(s) to Sheet." if flushed else ""
+    render_line = ""
+    if is_render_environment():
+        is_render_synced = (
+            storage.get_app_setting("apps_script_render_env_synced") == cleaned_url
+            or (config is not None and config.apps_script_url == cleaned_url)
+        )
+        if is_render_synced:
+            render_line = (
+                "\n☁️ Saved permanently in Render Environment "
+                "(<code>GOOGLE_APPS_SCRIPT_URL</code>)."
+            )
+        else:
+            render_line = (
+                "\n\n📌 <b>Keep saved across Render restarts:</b>\n"
+                "In Render Dashboard → <b>Environment</b>, set:\n"
+                f"<code>GOOGLE_APPS_SCRIPT_URL={html.escape(cleaned_url)}</code>"
+            )
+
     await message.answer(
         f"{ICON_DONE} <b>2-Way Google Sheet Sync Active!</b>\n"
         f"📄 <b>{html.escape(info)}</b>{flush_line}\n"
-        f"Ticks and new chores from Telegram now update your Google Sheet automatically.",
+        f"Ticks and new chores from Telegram now update your Google Sheet automatically."
+        f"{render_line}",
         disable_web_page_preview=True,
     )
 
@@ -249,6 +275,7 @@ async def cmd_connect(
         secret=secret,
         sheets=sheets,
         storage=storage,
+        config=config,
     )
 
 
@@ -257,6 +284,7 @@ async def on_apps_script_url_pasted(
     message: Message,
     storage: Storage,
     sheets: GoogleSheetClient,
+    config: Config | None = None,
 ) -> None:
     """Allow pasting the deployed Google Apps Script Web App URL directly into chat."""
     clear_pending_add(message.chat.id)
@@ -266,4 +294,5 @@ async def on_apps_script_url_pasted(
         secret=None,
         sheets=sheets,
         storage=storage,
+        config=config,
     )

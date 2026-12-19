@@ -18,7 +18,7 @@ from aiogram.types import BotCommand
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot.config import BASE_DIR, Config, load_config
+from bot.config import BASE_DIR, Config, is_render_environment, load_config
 from bot.handlers import AccessAndUserMiddleware, setup_routers
 from bot.health import HealthServer
 from bot.news import NewsService
@@ -101,6 +101,13 @@ async def run_bot(config: Config | None = None) -> None:
             )
             logger.info("Pre-registered allowed chat_id=%s for scheduled alerts", allowed_id)
 
+    if cfg.apps_script_url:
+        storage.set_app_setting("apps_script_url", cfg.apps_script_url)
+        if is_render_environment():
+            storage.set_app_setting("apps_script_render_env_synced", cfg.apps_script_url)
+    if cfg.apps_script_secret:
+        storage.set_app_setting("apps_script_secret", cfg.apps_script_secret)
+
     saved_script_url = cfg.apps_script_url or storage.get_app_setting("apps_script_url")
     saved_script_secret = cfg.apps_script_secret or storage.get_app_setting("apps_script_secret")
     sheets = GoogleSheetClient(
@@ -111,6 +118,10 @@ async def run_bot(config: Config | None = None) -> None:
         sheet_gid=cfg.sheet_gid,
         service_account_info=cfg.service_account_info,
     )
+    if cfg.service_account_info:
+        logger.info("2-way Google Sheets sync active via GOOGLE_SERVICE_ACCOUNT_JSON")
+    elif saved_script_url:
+        logger.info("2-way Google Sheets sync active via Apps Script Web App URL")
     news_service = NewsService(
         api_key=cfg.news_api_key,
         storage=storage,

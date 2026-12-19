@@ -70,7 +70,7 @@ Start-ScheduledTask -TaskName "DailyChoresTelegramBot"
 1. Open your Google Sheet → **Extensions → Apps Script**.
 2. Replace the editor code with `apps_script/Code.gs` and press **Save**.
 3. Click **Deploy → New deployment → Web app** (*Execute as: Me*, *Who has access: Anyone*) and copy the `https://script.google.com/macros/s/.../exec` URL.
-4. **Paste that Web App URL directly into your Telegram bot chat** (or set `GOOGLE_APPS_SCRIPT_URL=` in `.env` / Render Environment Variables).
+4. Connect via `/connect https://script.google.com/macros/s/.../exec` in Telegram **and** set `GOOGLE_APPS_SCRIPT_URL` in Render → **Environment** (or set `RENDER_API_KEY` on Render so `/connect` updates Render Environment Variables automatically across restarts).
 
 ## Deploying on Render (Web Service)
 When deployed as a Render **Web Service**, Render sets `PORT` automatically and expects an open HTTP port. The bot detects `PORT` and starts a lightweight health-check server on `0.0.0.0:$PORT` (`/`, `/health`, `/healthz`) alongside Telegram polling.

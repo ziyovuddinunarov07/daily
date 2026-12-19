@@ -148,7 +148,14 @@ class SheetTwoWayWritebackTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, json={"ok": False, "error": "row_not_found"})
                 return httpx.Response(200, json={"ok": True, "row": payload["row_number"], "done": payload["done"]})
             if act == "set_all":
-                return httpx.Response(200, json={"ok": True, "updated": len(payload.get("tasks", []))})
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "updated": len(payload.get("tasks", [])),
+                        "row_map": {"172": 175},
+                    },
+                )
             if act == "add_tasks":
                 count = len(payload.get("tasks", []))
                 return httpx.Response(
@@ -190,11 +197,13 @@ class SheetTwoWayWritebackTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(bad_tog)
 
-            # Batch set_all & add_tasks
-            ok_all = await client.push_set_all_done(
+            # Batch set_all & add_tasks (verifies shifted row_map from Apps Script is returned)
+            ok_all, row_map_all, err_all = await client.write_all_done(
                 task_date=d, tasks=[(172, "Read MBA book")], done=True
             )
             self.assertTrue(ok_all)
+            self.assertIsNone(err_all)
+            self.assertEqual(row_map_all, {172: 175})
 
             rows = await client.push_add_tasks(
                 task_date=d, items=[("Workout 30m", "Health"), ("Plan tomorrow", "Strategy")]

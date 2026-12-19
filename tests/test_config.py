@@ -6,11 +6,14 @@ import unittest
 from pathlib import Path
 
 from bot.config import (
+    clean_apps_script_url,
     extract_document_source,
     extract_sheet_id_and_gid,
+    is_apps_script_url,
     load_config,
     parse_checkin_time,
     parse_time_hhmm,
+    persist_env_var,
 )
 
 
@@ -146,10 +149,72 @@ class ConfigTests(unittest.TestCase):
                 )
                 os.environ.pop("GOOGLE_SHEET_GID", None)
                 os.environ.pop("GOOGLE_SERVICE_ACCOUNT_JSON", None)
+
+                # GOOGLE_APPS_SCRIPT_URL (including accidental quotes and Workspace URLs) loads persistently
+                quoted_script_url = '"https://script.google.com/macros/s/AKfycbxPersistRenderTest123/exec"'
+                os.environ["GOOGLE_APPS_SCRIPT_URL"] = quoted_script_url
+                cfg_script = load_config(env_file)
+                self.assertEqual(
+                    cfg_script.apps_script_url,
+                    "https://script.google.com/macros/s/AKfycbxPersistRenderTest123/exec",
+                )
+                self.assertTrue(cfg_script.has_two_way_config)
+                os.environ.pop("GOOGLE_APPS_SCRIPT_URL", None)
             finally:
                 for k, v in old_keys.items():
                     if v is not None:
                         os.environ[k] = v
+
+    def test_apps_script_url_validation_and_env_file_persistence(self) -> None:
+        self.assertTrue(
+            is_apps_script_url("https://script.google.com/macros/s/AKfycbx123_abc-DEF/exec")
+        )
+        self.assertTrue(
+            is_apps_script_url('"https://script.google.com/macros/s/AKfycbx123_abc-DEF/exec"')
+        )
+        self.assertTrue(
+            is_apps_script_url(
+                "https://script.google.com/a/macros/example.edu/s/AKfycbx123_abc-DEF/exec"
+            )
+        )
+        self.assertFalse(
+            is_apps_script_url(
+                "https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit"
+            )
+        )
+        self.assertEqual(
+            clean_apps_script_url(" 'https://script.google.com/macros/s/abc/exec' "),
+            "https://script.google.com/macros/s/abc/exec",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            created_env = Path(tmp) / ".env"
+            self.assertFalse(persist_env_var("GOOGLE_APPS_SCRIPT_URL", "https://example", created_env))
+            self.assertTrue(
+                persist_env_var(
+                    "GOOGLE_APPS_SCRIPT_URL",
+                    "https://script.google.com/macros/s/first/exec",
+                    created_env,
+                    create_if_missing=True,
+                )
+            )
+            self.assertIn(
+                "GOOGLE_APPS_SCRIPT_URL=https://script.google.com/macros/s/first/exec",
+                created_env.read_text(encoding="utf-8"),
+            )
+            self.assertTrue(
+                persist_env_var(
+                    "GOOGLE_APPS_SCRIPT_URL",
+                    "https://script.google.com/macros/s/second/exec",
+                    created_env,
+                )
+            )
+            text = created_env.read_text(encoding="utf-8")
+            self.assertIn(
+                "GOOGLE_APPS_SCRIPT_URL=https://script.google.com/macros/s/second/exec",
+                text,
+            )
+            self.assertNotIn("first", text)
 
 
 if __name__ == "__main__":

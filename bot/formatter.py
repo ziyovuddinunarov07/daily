@@ -495,8 +495,8 @@ def format_sheet_connect_guide(
         f"1. Set <code>GOOGLE_SERVICE_ACCOUNT_JSON</code> (and <code>GOOGLE_SHEET_GID=1001</code>) in environment variables.\n"
         f"2. Share your <a href=\"{html.escape(sheet_url)}\">Google Sheet</a> with the service account email as <b>Editor</b>.\n\n"
         f"<b>Option B — Google Apps Script Web App:</b>\n"
-        f"1. Open <b>Extensions → Apps Script</b>, paste <code>apps_script/Code.gs</code>, and deploy as Web App (<i>Anyone</i>).\n"
-        f"2. Send the <code>https://script.google.com/macros/s/.../exec</code> URL here in chat."
+        f"1. Open <b>Extensions → Apps Script</b>, paste <code>apps_script/Code.gs</code>, and deploy as Web App (<i>Execute as: Me</i>, <i>Who has access: Anyone</i>).\n"
+        f"2. Run <code>/connect https://script.google.com/macros/s/.../exec</code> here (and set <code>GOOGLE_APPS_SCRIPT_URL</code> in Render → Environment so it persists across restarts)."
     )
 
 

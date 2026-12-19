@@ -2,11 +2,12 @@
  * 2-Way Google Sheets Sync Webhook for Daily Chores Telegram Bot.
  *
  * Supports:
- * - Ticking / unticking task checkboxes from Telegram (single & batch)
- * - Adding new chores from Telegram directly into the matching date rows
- *   with real tickable Google Sheets checkboxes
+ * - Toggling Column C (Done) checkboxes as real booleans (TRUE / FALSE)
+ * - Batch-updating "Complete All" / "Reset All" for a given date
+ * - Adding new chores into Columns A/B/C for a given DD.MM date
+ *   (filling pre-allocated empty rows first, then inserting rows chronologically)
  *
- * Quick 1-Minute Setup:
+ * Quick Setup:
  * 1. Open your Google Sheet -> Extensions -> Apps Script.
  * 2. Replace all code in Code.gs with this file and press Save (Ctrl+S).
  * 3. Click Deploy -> New deployment -> Select type: Web app:
@@ -14,8 +15,8 @@
  *      - Who has access: Anyone
  * 4. Click Deploy, authorize access, and copy the Web App URL
  *    (https://script.google.com/macros/s/.../exec).
- * 5. Paste that Web App URL directly into your Telegram bot chat
- *    (or set GOOGLE_APPS_SCRIPT_URL in .env / Render).
+ * 5. Connect via /connect <url> in Telegram AND set GOOGLE_APPS_SCRIPT_URL=<url>
+ *    in Render -> Environment so it persists across Render restarts.
  */
 
 const SECRET_TOKEN = "";
@@ -25,12 +26,13 @@ const DEFAULT_SHEET_NAME = "Daily Chores";
 
 function doGet() {
   try {
-    const target = resolveSpreadsheetAndSheet({});
+    const target = resolveSpreadsheetAndSheet({}, false);
     return jsonResponse({
       ok: true,
       status: "connected",
       spreadsheet: target.ss.getName(),
       sheet: target.sheet.getName(),
+      sheet_gid: target.sheet.getSheetId(),
     });
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err) });
@@ -38,15 +40,16 @@ function doGet() {
 }
 
 function doPost(e) {
+  let lock = null;
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || "{}");
     if (SECRET_TOKEN && String(body.secret || "") !== SECRET_TOKEN) {
       return jsonResponse({ ok: false, error: "unauthorized" });
     }
 
-    const target = resolveSpreadsheetAndSheet(body);
-    const sheet = target.sheet;
     const action = String(body.action || "toggle").trim().toLowerCase();
+    const target = resolveSpreadsheetAndSheet(body, true);
+    const sheet = target.sheet;
 
     if (action === "ping") {
       return jsonResponse({
@@ -54,8 +57,12 @@ function doPost(e) {
         status: "connected",
         spreadsheet: target.ss.getName(),
         sheet: sheet.getName(),
+        sheet_gid: sheet.getSheetId(),
       });
     }
+
+    lock = LockService.getScriptLock();
+    lock.waitLock(15000);
 
     const cols = detectColumns(sheet);
 
@@ -72,17 +79,20 @@ function doPost(e) {
     return jsonResponse({ ok: false, error: "unknown_action:" + action });
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err) });
+  } finally {
+    if (lock) {
+      try {
+        lock.releaseLock();
+      } catch (_) {}
+    }
   }
 }
 
-function resolveSpreadsheetAndSheet(body) {
-  let ss = null;
-  const requestedId = String(body.sheet_id || "").trim();
-  if (requestedId) {
+function resolveSpreadsheetAndSheet(body, fromBotRequest) {
+  let ss = SpreadsheetApp.getActiveSpreadsheet();
+  const requestedId = String((body && body.sheet_id) || "").trim();
+  if (requestedId && (!ss || ss.getId() !== requestedId)) {
     ss = SpreadsheetApp.openById(requestedId);
-  }
-  if (!ss) {
-    ss = SpreadsheetApp.getActiveSpreadsheet();
   }
   if (!ss && DEFAULT_SHEET_ID) {
     ss = SpreadsheetApp.openById(DEFAULT_SHEET_ID);
@@ -92,22 +102,24 @@ function resolveSpreadsheetAndSheet(body) {
   }
 
   let sheet = null;
-  const requestedGid = body.sheet_gid !== undefined && body.sheet_gid !== null
-    ? String(body.sheet_gid).trim()
-    : "";
+  const hasGidKey = body && body.sheet_gid !== undefined && body.sheet_gid !== null;
+  const requestedGid = hasGidKey ? String(body.sheet_gid).trim() : "";
+  const allSheets = ss.getSheets();
 
   if (requestedGid !== "") {
     const gidNum = Number(requestedGid);
-    const allSheets = ss.getSheets();
     for (let i = 0; i < allSheets.length; i++) {
       if (allSheets[i].getSheetId() === gidNum) {
         sheet = allSheets[i];
         break;
       }
     }
+  } else if (fromBotRequest && hasGidKey) {
+    // When bot GOOGLE_SHEET_GID is blank, Google CSV export reads the first tab (index 0)
+    sheet = allSheets[0] || null;
   }
+
   if (!sheet && DEFAULT_SHEET_GID !== null) {
-    const allSheets = ss.getSheets();
     for (let i = 0; i < allSheets.length; i++) {
       if (allSheets[i].getSheetId() === Number(DEFAULT_SHEET_GID)) {
         sheet = allSheets[i];
@@ -116,41 +128,80 @@ function resolveSpreadsheetAndSheet(body) {
     }
   }
   if (!sheet) {
-    sheet = ss.getSheetByName(DEFAULT_SHEET_NAME) || ss.getSheets()[0];
+    sheet = ss.getSheetByName(DEFAULT_SHEET_NAME) || allSheets[0];
+  }
+  if (!sheet) {
+    throw new Error("Spreadsheet contains no worksheet tabs.");
   }
   return { ss: ss, sheet: sheet };
 }
 
 function detectColumns(sheet) {
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, 3).setValues([["Day", "Task / Activity", "Done"]]);
+  }
   const lastCol = Math.max(3, sheet.getLastColumn());
   const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
-  const dayCol = findCol(headers, ["day", "date"], 1);
-  const taskCol = findCol(headers, ["task / activity", "task", "activity", "chore", "todo"], 2);
-  const explicitDoneCol = findCol(headers, ["done", "status", "completed", "check"], 0);
-  const explicitCatCol = findCol(headers, ["category", "tag", "group", "type"], 0);
+
+  const dayCol = findCol(headers, ["day", "date"], 1, []);
+  const taskCol = findCol(
+    headers,
+    ["task / activity", "task", "activity", "chore", "work", "todo"],
+    dayCol === 2 ? 1 : 2,
+    [dayCol]
+  );
+  const explicitDoneCol = findCol(
+    headers,
+    ["done", "status", "completed", "check"],
+    0,
+    [dayCol, taskCol]
+  );
+  const explicitCatCol = findCol(
+    headers,
+    ["category", "tag", "group", "type"],
+    0,
+    explicitDoneCol ? [dayCol, taskCol, explicitDoneCol] : [dayCol, taskCol]
+  );
   const doneCol = explicitDoneCol || (explicitCatCol === 3 ? 4 : 3);
   const catCol = explicitCatCol && explicitCatCol !== doneCol ? explicitCatCol : 0;
+
   return {
     dayCol: dayCol,
     taskCol: taskCol,
     catCol: catCol,
     doneCol: doneCol,
-    totalCols: Math.max(lastCol, doneCol, catCol),
+    totalCols: Math.max(lastCol, dayCol, taskCol, doneCol, catCol),
   };
 }
 
-function setCheckboxDone(sheet, rowNumber, doneCol, doneValue) {
+function setCheckboxDone(sheet, rowNumber, doneCol, doneValue, knownRawVal) {
   const cell = sheet.getRange(rowNumber, doneCol);
-  const currentVal = cell.getValue();
-  const rule = cell.getDataValidation();
-  const isCheckbox =
-    typeof currentVal === "boolean" ||
-    (rule !== null &&
-      rule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX);
-  if (!isCheckbox) {
-    cell.insertCheckboxes();
+  const currentVal = arguments.length >= 5 ? knownRawVal : cell.getValue();
+  if (typeof currentVal !== "boolean") {
+    const rule = cell.getDataValidation();
+    const isCheckbox =
+      rule !== null &&
+      rule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
+    if (!isCheckbox) {
+      cell.insertCheckboxes();
+    }
   }
   cell.setValue(Boolean(doneValue));
+}
+
+function writePlainTextCell(sheet, rowNumber, colNumber, textValue) {
+  const cell = sheet.getRange(rowNumber, colNumber);
+  const str = String(textValue || "");
+  if (/^[=+\-@]/.test(str)) {
+    cell.setNumberFormat("@");
+  }
+  cell.setValue(str);
+}
+
+function writeDayCell(sheet, rowNumber, dayCol, label) {
+  const dayCell = sheet.getRange(rowNumber, dayCol);
+  dayCell.setNumberFormat("@");
+  dayCell.setValue(String(label || ""));
 }
 
 function handleToggle(sheet, cols, body) {
@@ -164,7 +215,7 @@ function handleToggle(sheet, cols, body) {
     const cellTitle = normalizeTitle(
       sheet.getRange(rowNumber, cols.taskCol).getDisplayValue()
     );
-    if (!title || cellTitle === title) {
+    if (cellTitle && (!title || cellTitle === title)) {
       setCheckboxDone(sheet, rowNumber, cols.doneCol, done);
       SpreadsheetApp.flush();
       return jsonResponse({ ok: true, row: rowNumber, done: done });
@@ -180,37 +231,49 @@ function handleToggle(sheet, cols, body) {
       .getValues();
 
     let currentDm = null;
+    let bestDateMatchRow = 0;
+    let bestDateDist = Infinity;
     let titleOnlyMatchRow = 0;
 
     for (let i = 0; i < displayRows.length; i++) {
-      const parsedDm = parseRowDayMonth(
-        displayRows[i][cols.dayCol - 1],
-        rawRows[i][cols.dayCol - 1]
-      );
+      const rawDayText = String(displayRows[i][cols.dayCol - 1] || "").trim();
+      const parsedDm = parseRowDayMonth(rawDayText, rawRows[i][cols.dayCol - 1]);
       if (parsedDm !== null) {
         currentDm = parsedDm;
-      } else if (String(displayRows[i][cols.dayCol - 1] || "").trim() !== "") {
+      } else if (rawDayText !== "") {
         currentDm = null;
       }
 
       const rTitle = normalizeTitle(displayRows[i][cols.taskCol - 1]);
       if (rTitle && rTitle === title) {
+        const candidateRow = i + 2;
         if (!targetDm || currentDm === targetDm) {
-          const targetRow = i + 2;
-          setCheckboxDone(sheet, targetRow, cols.doneCol, done);
-          SpreadsheetApp.flush();
-          return jsonResponse({ ok: true, row: targetRow, done: done });
-        }
-        if (!titleOnlyMatchRow) {
-          titleOnlyMatchRow = i + 2;
+          if (rowNumber < 2) {
+            bestDateMatchRow = candidateRow;
+            break;
+          }
+          const dist = Math.abs(candidateRow - rowNumber);
+          if (dist < bestDateDist) {
+            bestDateDist = dist;
+            bestDateMatchRow = candidateRow;
+          }
+        } else if (!titleOnlyMatchRow) {
+          titleOnlyMatchRow = candidateRow;
         }
       }
     }
 
-    if (titleOnlyMatchRow >= 2) {
-      setCheckboxDone(sheet, titleOnlyMatchRow, cols.doneCol, done);
+    const chosenRow = bestDateMatchRow || titleOnlyMatchRow;
+    if (chosenRow >= 2) {
+      setCheckboxDone(
+        sheet,
+        chosenRow,
+        cols.doneCol,
+        done,
+        rawRows[chosenRow - 2][cols.doneCol - 1]
+      );
       SpreadsheetApp.flush();
-      return jsonResponse({ ok: true, row: titleOnlyMatchRow, done: done });
+      return jsonResponse({ ok: true, row: chosenRow, done: done });
     }
   }
 
@@ -223,9 +286,13 @@ function handleSetAll(sheet, cols, body) {
   const items = Array.isArray(body.tasks) ? body.tasks : [];
   const lastRow = sheet.getLastRow();
   const updatedRows = [];
+  const rowMap = {};
 
   if (lastRow < 2) {
-    return jsonResponse({ ok: true, updated: 0, rows: [] });
+    if (items.length > 0) {
+      return jsonResponse({ ok: false, error: "row_not_found" });
+    }
+    return jsonResponse({ ok: true, updated: 0, rows: [], row_map: {} });
   }
 
   const displayRows = sheet
@@ -239,17 +306,17 @@ function handleSetAll(sheet, cols, body) {
   const rowDms = [];
   let seenDm = null;
   for (let i = 0; i < displayRows.length; i++) {
-    const parsedDm = parseRowDayMonth(
-      displayRows[i][cols.dayCol - 1],
-      rawRows[i][cols.dayCol - 1]
-    );
+    const rawDayText = String(displayRows[i][cols.dayCol - 1] || "").trim();
+    const parsedDm = parseRowDayMonth(rawDayText, rawRows[i][cols.dayCol - 1]);
     if (parsedDm !== null) {
       seenDm = parsedDm;
-    } else if (String(displayRows[i][cols.dayCol - 1] || "").trim() !== "") {
+    } else if (rawDayText !== "") {
       seenDm = null;
     }
     rowDms.push(seenDm);
   }
+
+  const usedRows = {};
 
   if (items.length > 0) {
     for (let k = 0; k < items.length; k++) {
@@ -258,46 +325,81 @@ function handleSetAll(sheet, cols, body) {
       const tNorm = normalizeTitle(item.title);
       let matchedRow = 0;
 
-      if (rNum >= 2 && rNum <= lastRow) {
+      if (rNum >= 2 && rNum <= lastRow && !usedRows[rNum]) {
         const idx = rNum - 2;
         const cellNorm = normalizeTitle(displayRows[idx][cols.taskCol - 1]);
-        if (!tNorm || cellNorm === tNorm) {
+        if (cellNorm && (!tNorm || cellNorm === tNorm)) {
           matchedRow = rNum;
         }
       }
+
       if (!matchedRow && tNorm) {
+        let bestDist = Infinity;
+        let fallbackRow = 0;
         for (let i = 0; i < displayRows.length; i++) {
-          if (
-            normalizeTitle(displayRows[i][cols.taskCol - 1]) === tNorm &&
-            (!targetDm || rowDms[i] === targetDm)
-          ) {
-            matchedRow = i + 2;
-            break;
+          const candidateRow = i + 2;
+          if (usedRows[candidateRow]) {
+            continue;
+          }
+          if (normalizeTitle(displayRows[i][cols.taskCol - 1]) === tNorm) {
+            if (!targetDm || rowDms[i] === targetDm) {
+              const dist = rNum >= 2 ? Math.abs(candidateRow - rNum) : i;
+              if (dist < bestDist) {
+                bestDist = dist;
+                matchedRow = candidateRow;
+              }
+            } else if (!fallbackRow) {
+              fallbackRow = candidateRow;
+            }
           }
         }
+        if (!matchedRow && fallbackRow >= 2) {
+          matchedRow = fallbackRow;
+        }
       }
+
       if (matchedRow >= 2) {
-        setCheckboxDone(sheet, matchedRow, cols.doneCol, done);
+        usedRows[matchedRow] = true;
+        if (rNum >= 2) {
+          rowMap[String(rNum)] = matchedRow;
+        }
+        setCheckboxDone(
+          sheet,
+          matchedRow,
+          cols.doneCol,
+          done,
+          rawRows[matchedRow - 2][cols.doneCol - 1]
+        );
         updatedRows.push(matchedRow);
       }
+    }
+
+    if (updatedRows.length === 0) {
+      return jsonResponse({ ok: false, error: "row_not_found" });
     }
   } else if (targetDm) {
     for (let i = 0; i < displayRows.length; i++) {
       const hasTitle = normalizeTitle(displayRows[i][cols.taskCol - 1]) !== "";
       if (rowDms[i] === targetDm && hasTitle) {
         const r = i + 2;
-        setCheckboxDone(sheet, r, cols.doneCol, done);
+        setCheckboxDone(sheet, r, cols.doneCol, done, rawRows[i][cols.doneCol - 1]);
         updatedRows.push(r);
       }
     }
   }
 
   SpreadsheetApp.flush();
-  return jsonResponse({ ok: true, updated: updatedRows.length, rows: updatedRows });
+  return jsonResponse({
+    ok: true,
+    updated: updatedRows.length,
+    rows: updatedRows,
+    row_map: rowMap,
+  });
 }
 
 function handleAddTasks(sheet, cols, body) {
   const targetDm = extractTargetDayMonth(body);
+  const refParts = extractReferenceYearMonth(body, targetDm);
   const dayLabel = formatDayLabel(body, targetDm);
   let incoming = [];
 
@@ -326,6 +428,7 @@ function handleAddTasks(sheet, cols, body) {
       sheet,
       cols,
       targetDm,
+      refParts,
       dayLabel,
       title,
       category,
@@ -345,8 +448,42 @@ function handleAddTasks(sheet, cols, body) {
   });
 }
 
-function placeSingleTask(sheet, cols, targetDm, dayLabel, title, category, done) {
+function buildMergedDayRowMap(sheet, dayCol, lastRow) {
+  const mergedMap = {};
+  if (lastRow < 2) {
+    return mergedMap;
+  }
+  const mergedRanges = sheet.getRange(2, dayCol, lastRow - 1, 1).getMergedRanges();
+  for (let i = 0; i < mergedRanges.length; i++) {
+    const rng = mergedRanges[i];
+    if (rng.getColumn() > dayCol || rng.getLastColumn() < dayCol) {
+      continue;
+    }
+    const topCell = sheet.getRange(rng.getRow(), dayCol);
+    const dm = parseRowDayMonth(topCell.getDisplayValue(), topCell.getValue());
+    if (dm !== null) {
+      const startR = Math.max(2, rng.getRow());
+      const endR = Math.min(lastRow, rng.getLastRow());
+      for (let r = startR; r <= endR; r++) {
+        mergedMap[r] = dm;
+      }
+    }
+  }
+  return mergedMap;
+}
+
+function placeSingleTask(
+  sheet,
+  cols,
+  targetDm,
+  refParts,
+  dayLabel,
+  title,
+  category,
+  done
+) {
   const lastRow = sheet.getLastRow();
+  let lastDatedOrTaskRow = 1;
 
   if (lastRow >= 2 && targetDm) {
     const displayRows = sheet
@@ -355,100 +492,145 @@ function placeSingleTask(sheet, cols, targetDm, dayLabel, title, category, done)
     const rawRows = sheet
       .getRange(2, 1, lastRow - 1, cols.totalCols)
       .getValues();
+    const mergedDayMap = buildMergedDayRowMap(sheet, cols.dayCol, lastRow);
 
     let seenDm = null;
     let firstEmptySlotRow = 0;
     let lastRowForDate = 0;
     let firstLaterDateRow = 0;
     let existingDayDisplay = "";
-    const targetSortKey = dmToSortKey(targetDm);
+    const targetSortKey = dmToSortKey(targetDm, refParts.year, refParts.month);
 
     for (let i = 0; i < displayRows.length; i++) {
+      const rowNum = i + 2;
       const rawDayDisplay = String(displayRows[i][cols.dayCol - 1] || "").trim();
       const taskText = String(displayRows[i][cols.taskCol - 1] || "").trim();
       const parsedDm = parseRowDayMonth(rawDayDisplay, rawRows[i][cols.dayCol - 1]);
-      if (parsedDm !== null) {
-        seenDm = parsedDm;
+      const mergedDm = mergedDayMap[rowNum] || null;
+      const explicitDm = parsedDm !== null ? parsedDm : mergedDm;
+
+      if (explicitDm !== null) {
+        seenDm = explicitDm;
       } else if (rawDayDisplay !== "") {
         seenDm = null;
       }
 
-      const rowDm = rawDayDisplay ? parsedDm : (taskText ? seenDm : null);
+      if (rawDayDisplay || taskText || mergedDm !== null) {
+        lastDatedOrTaskRow = rowNum;
+      }
+
+      const rowDm = explicitDm !== null
+        ? explicitDm
+        : (rawDayDisplay ? null : (taskText ? seenDm : null));
+
       if (rowDm === targetDm) {
-        const rowNum = i + 2;
         lastRowForDate = rowNum;
         if (rawDayDisplay && !existingDayDisplay) {
           existingDayDisplay = rawDayDisplay;
         }
-        if (parsedDm === targetDm && !taskText && !firstEmptySlotRow) {
+        if (explicitDm === targetDm && !taskText && !firstEmptySlotRow) {
           firstEmptySlotRow = rowNum;
         }
       } else if (
         rowDm !== null &&
         targetSortKey > 0 &&
-        dmToSortKey(rowDm) > targetSortKey &&
+        dmToSortKey(rowDm, refParts.year, refParts.month) > targetSortKey &&
         !firstLaterDateRow
       ) {
-        firstLaterDateRow = i + 2;
+        firstLaterDateRow = rowNum;
       }
     }
 
-    // 1. Fill first pre-allocated blank row for that date
+    // 1. Fill first pre-allocated empty row for that DD.MM date
     if (firstEmptySlotRow >= 2) {
-      sheet.getRange(firstEmptySlotRow, cols.taskCol).setValue(title);
+      writePlainTextCell(sheet, firstEmptySlotRow, cols.taskCol, title);
       if (category && cols.catCol) {
-        sheet.getRange(firstEmptySlotRow, cols.catCol).setValue(category);
+        writePlainTextCell(sheet, firstEmptySlotRow, cols.catCol, category);
       }
-      setCheckboxDone(sheet, firstEmptySlotRow, cols.doneCol, done);
+      setCheckboxDone(
+        sheet,
+        firstEmptySlotRow,
+        cols.doneCol,
+        done,
+        rawRows[firstEmptySlotRow - 2][cols.doneCol - 1]
+      );
       return firstEmptySlotRow;
     }
 
-    // 2. All pre-allocated rows for this date are full -> insert a new row right below this date block
+    // 2. All pre-allocated rows for this DD.MM date are full -> insert a new row right below this date block
     if (lastRowForDate >= 2) {
       sheet.insertRowAfter(lastRowForDate);
       const newRow = lastRowForDate + 1;
       const labelToWrite = existingDayDisplay || dayLabel;
-      const dayCell = sheet.getRange(newRow, cols.dayCol);
-      dayCell.setNumberFormat("@");
-      dayCell.setValue(labelToWrite);
-      sheet.getRange(newRow, cols.taskCol).setValue(title);
+      writeDayCell(sheet, newRow, cols.dayCol, labelToWrite);
+      writePlainTextCell(sheet, newRow, cols.taskCol, title);
       if (category && cols.catCol) {
-        sheet.getRange(newRow, cols.catCol).setValue(category);
+        writePlainTextCell(sheet, newRow, cols.catCol, category);
       }
       setCheckboxDone(sheet, newRow, cols.doneCol, done);
       return newRow;
     }
 
-    // 3a. Date does not exist yet, but a later date exists -> insert chronologically before firstLaterDateRow
+    // 3. Date does not exist yet, and a later date exists -> insert chronologically before firstLaterDateRow
     if (firstLaterDateRow >= 2) {
       sheet.insertRowBefore(firstLaterDateRow);
       const newRow = firstLaterDateRow;
-      const dayCell = sheet.getRange(newRow, cols.dayCol);
-      dayCell.setNumberFormat("@");
-      dayCell.setValue(dayLabel);
-      sheet.getRange(newRow, cols.taskCol).setValue(title);
+      if (newRow === 2 && lastRow >= 2) {
+        // Inherit data row formatting from shifted row 3 instead of header row 1
+        sheet
+          .getRange(3, 1, 1, cols.totalCols)
+          .copyFormatToRange(sheet, 1, cols.totalCols, 2, 2);
+      }
+      writeDayCell(sheet, newRow, cols.dayCol, dayLabel);
+      writePlainTextCell(sheet, newRow, cols.taskCol, title);
       if (category && cols.catCol) {
-        sheet.getRange(newRow, cols.catCol).setValue(category);
+        writePlainTextCell(sheet, newRow, cols.catCol, category);
       }
       setCheckboxDone(sheet, newRow, cols.doneCol, done);
       return newRow;
     }
+  } else if (lastRow >= 2) {
+    const checkRows = sheet
+      .getRange(2, 1, lastRow - 1, Math.max(cols.dayCol, cols.taskCol))
+      .getDisplayValues();
+    for (let i = 0; i < checkRows.length; i++) {
+      const dTxt = String(checkRows[i][cols.dayCol - 1] || "").trim();
+      const tTxt = String(checkRows[i][cols.taskCol - 1] || "").trim();
+      if (dTxt || tTxt) {
+        lastDatedOrTaskRow = i + 2;
+      }
+    }
   }
 
-  // 3. Date does not exist yet in the sheet -> append a new row at the bottom
-  const appendRow = Math.max(2, lastRow + 1);
-  const dayCell = sheet.getRange(appendRow, cols.dayCol);
-  dayCell.setNumberFormat("@");
-  dayCell.setValue(dayLabel);
-  sheet.getRange(appendRow, cols.taskCol).setValue(title);
+  // 4. Date does not exist yet and is after all existing dates -> place right below last active row
+  const appendRow = Math.max(2, lastDatedOrTaskRow + 1);
+  writeDayCell(sheet, appendRow, cols.dayCol, dayLabel);
+  writePlainTextCell(sheet, appendRow, cols.taskCol, title);
   if (category && cols.catCol) {
-    sheet.getRange(appendRow, cols.catCol).setValue(category);
+    writePlainTextCell(sheet, appendRow, cols.catCol, category);
   }
   setCheckboxDone(sheet, appendRow, cols.doneCol, done);
   return appendRow;
 }
 
-function dmToSortKey(dm) {
+function extractReferenceYearMonth(body, targetDm) {
+  const iso = String((body && body.date) || "").trim();
+  const isoMatch = iso.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (isoMatch) {
+    return { year: Number(isoMatch[1]), month: Number(isoMatch[2]) };
+  }
+  const now = new Date();
+  let fallbackMonth = now.getMonth() + 1;
+  if (targetDm) {
+    const parts = String(targetDm).split(".");
+    if (parts.length >= 2) {
+      fallbackMonth = Number(parts[1]) || fallbackMonth;
+    }
+  }
+  return { year: now.getFullYear(), month: fallbackMonth };
+}
+
+function dmToSortKey(dm, refYear, refMonth) {
   if (!dm) {
     return 0;
   }
@@ -456,7 +638,19 @@ function dmToSortKey(dm) {
   if (parts.length < 2) {
     return 0;
   }
-  return Number(parts[1]) * 100 + Number(parts[0]);
+  const day = Number(parts[0]);
+  const month = Number(parts[1]);
+  if (!day || !month) {
+    return 0;
+  }
+  let year = Number(refYear) || new Date().getFullYear();
+  const rMonth = Number(refMonth) || month;
+  if (month === 12 && rMonth === 1) {
+    year -= 1;
+  } else if (month === 1 && rMonth === 12) {
+    year += 1;
+  }
+  return year * 10000 + month * 100 + day;
 }
 
 function normalizeTitle(val) {
@@ -467,27 +661,31 @@ function normalizeTitle(val) {
 }
 
 function extractTargetDayMonth(body) {
-  const iso = String(body.date || "").trim();
+  const iso = String((body && body.date) || "").trim();
   const isoMatch = iso.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
   if (isoMatch) {
     return Number(isoMatch[3]) + "." + Number(isoMatch[2]);
   }
-  const dot = String(body.day_dot || "").trim();
+  const dot = String((body && body.day_dot) || (body && body.day_short) || "").trim();
   return parseRowDayMonth(dot, dot);
 }
 
 function formatDayLabel(body, targetDm) {
-  if (body.day_short) {
-    return String(body.day_short).trim();
-  }
-  if (body.day_dot) {
+  if (body && body.day_dot) {
     return String(body.day_dot).trim();
   }
+  if (body && body.day_short) {
+    return String(body.day_short).trim();
+  }
   if (targetDm) {
-    const parts = targetDm.split(".");
+    const parts = String(targetDm).split(".");
     const d = Number(parts[0]);
     const m = Number(parts[1]);
-    return d + "." + (m < 10 ? "0" + m : String(m));
+    return (
+      (d < 10 ? "0" + d : String(d)) +
+      "." +
+      (m < 10 ? "0" + m : String(m))
+    );
   }
   return "";
 }
@@ -523,12 +721,11 @@ function parseRowDayMonth(displayVal, rawVal) {
     return Number(m[3]) + "." + Number(m[2]);
   }
 
-  // DD.MM or DD.MM.YYYY (note: if numeric 16.1 was stored for 16.10 in rawVal, displayVal usually preserves "16.10" or "16.1")
+  // DD.MM or DD.MM.YYYY
   m = text.match(/^(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\.?$/);
   if (m) {
     const day = Number(m[1]);
     let month = Number(m[2]);
-    // Handle numeric float truncation only if rawVal was a number like 16.1 when user meant October (10) vs January (1)
     if (
       typeof rawVal === "number" &&
       m[2].length === 1 &&
@@ -546,8 +743,8 @@ function parseRowDayMonth(displayVal, rawVal) {
   // DD/MM or DD-MM
   m = text.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?$/);
   if (m) {
-    let first = Number(m[1]);
-    let second = Number(m[2]);
+    const first = Number(m[1]);
+    const second = Number(m[2]);
     const day = second > 12 && first <= 12 ? second : first;
     const month = second > 12 && first <= 12 ? first : second;
     if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
@@ -558,13 +755,21 @@ function parseRowDayMonth(displayVal, rawVal) {
   return null;
 }
 
-function findCol(headers, candidates, fallbackOneBased) {
+function findCol(headers, candidates, fallbackOneBased, excludeCols) {
+  const excluded = excludeCols || [];
   for (let i = 0; i < headers.length; i++) {
+    const colOneBased = i + 1;
+    if (excluded.indexOf(colOneBased) !== -1) {
+      continue;
+    }
     const h = String(headers[i] || "").trim().toLowerCase();
+    if (!h) {
+      continue;
+    }
     for (let j = 0; j < candidates.length; j++) {
       const c = candidates[j];
       if (h === c || h.indexOf(c) !== -1) {
-        return i + 1;
+        return colOneBased;
       }
     }
   }

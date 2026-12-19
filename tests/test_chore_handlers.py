@@ -423,6 +423,113 @@ class ChoreHandlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await cmd_connect(guide_msg, self.config, self.storage, offline_sheets)  # type: ignore[arg-type]
         self.assertIn("2-Way Google Sheet Sync", guide_msg.answered[-1]["text"])
 
+    async def test_render_environment_apps_script_persistence_and_restart_survival(self) -> None:
+        import json
+        import os
+        import httpx
+        from bot.config import load_config
+        from bot.services import connect_writeback_url
+        from bot.sheets import GoogleSheetClient
+
+        webhook_url = "https://script.google.com/macros/s/AKfycbxRenderPersistent999/exec"
+        old_env = {
+            k: os.environ.pop(k, None)
+            for k in (
+                "RENDER",
+                "RENDER_SERVICE_ID",
+                "RENDER_API_KEY",
+                "GOOGLE_APPS_SCRIPT_URL",
+                "GOOGLE_APPS_SCRIPT_SECRET",
+            )
+        }
+        try:
+            # Case A: Running on Render without RENDER_API_KEY -> /connect activates sync and prints Render env var reminder
+            os.environ["RENDER"] = "true"
+            os.environ["RENDER_SERVICE_ID"] = "srv-dailychores123"
+            offline_sheets = _FakeSheets([], writeback=False)
+            connect_msg = _FakeMessage(chat_id=888, text=f"/connect {webhook_url}")
+            await cmd_connect(
+                connect_msg, self.config, self.storage, offline_sheets  # type: ignore[arg-type]
+            )
+            reply_a = connect_msg.answered[-1]["text"]
+            self.assertIn("2-Way Google Sheet Sync Active!", reply_a)
+            self.assertIn(f"GOOGLE_APPS_SCRIPT_URL={webhook_url}", reply_a)
+
+            # Case B: Running on Render WITH RENDER_API_KEY -> auto-saves GOOGLE_APPS_SCRIPT_URL via Render REST API PUT
+            os.environ["RENDER_API_KEY"] = "rnd_test_api_key_abc"
+            render_put_calls: list[tuple[str, str, dict]] = []
+
+            def render_api_handler(req: httpx.Request) -> httpx.Response:
+                body = json.loads(req.content.decode("utf-8"))
+                render_put_calls.append(
+                    (req.method, str(req.url), {"auth": req.headers.get("Authorization"), "body": body})
+                )
+                return httpx.Response(200, json={"key": "GOOGLE_APPS_SCRIPT_URL", "value": body["value"]})
+
+            mock_render_http = httpx.AsyncClient(transport=httpx.MockTransport(render_api_handler))
+            try:
+                ok, _, _ = await connect_writeback_url(
+                    offline_sheets,  # type: ignore[arg-type]
+                    self.storage,
+                    888,
+                    webhook_url,
+                    render_http_client=mock_render_http,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(len(render_put_calls), 1)
+                method, called_url, meta = render_put_calls[0]
+                self.assertEqual(method, "PUT")
+                self.assertEqual(
+                    called_url,
+                    "https://api.render.com/v1/services/srv-dailychores123/env-vars/GOOGLE_APPS_SCRIPT_URL",
+                )
+                self.assertEqual(meta["auth"], "Bearer rnd_test_api_key_abc")
+                self.assertEqual(meta["body"], {"value": webhook_url})
+                self.assertEqual(
+                    self.storage.get_app_setting("apps_script_render_env_synced"),
+                    webhook_url,
+                )
+
+                # Subsequent /connect message confirms permanent Render Environment storage
+                confirm_msg = _FakeMessage(chat_id=888, text=f"/connect {webhook_url}")
+                await cmd_connect(
+                    confirm_msg, self.config, self.storage, offline_sheets  # type: ignore[arg-type]
+                )
+                self.assertIn("Saved permanently in Render Environment", confirm_msg.answered[-1]["text"])
+            finally:
+                await mock_render_http.aclose()
+
+            # Case C: Simulate Render container restart with ephemeral SQLite wiped, reloading solely from GOOGLE_APPS_SCRIPT_URL env var
+            env_file = Path(self._tmp.name) / "render_restart.env"
+            env_file.write_text(
+                f"TELEGRAM_BOT_TOKEN=123:test\nGOOGLE_SHEET_URL={self.doc_url}\n",
+                encoding="utf-8",
+            )
+            os.environ["GOOGLE_APPS_SCRIPT_URL"] = webhook_url
+            restarted_cfg = load_config(env_file)
+            fresh_db = Storage(Path(self._tmp.name) / "ephemeral_wiped.sqlite3", self.tz)
+            try:
+                saved_url = restarted_cfg.apps_script_url or fresh_db.get_app_setting("apps_script_url")
+                restarted_client = GoogleSheetClient(
+                    csv_export_url=restarted_cfg.csv_export_url,
+                    apps_script_url=saved_url,
+                    sheet_id=restarted_cfg.sheet_id,
+                    sheet_gid=restarted_cfg.sheet_gid,
+                )
+                try:
+                    self.assertTrue(restarted_client.has_writeback)
+                    self.assertEqual(restarted_client.apps_script_url, webhook_url)
+                finally:
+                    await restarted_client.close()
+            finally:
+                fresh_db.close()
+        finally:
+            for k, v in old_env.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
 
 if __name__ == "__main__":
     unittest.main()
