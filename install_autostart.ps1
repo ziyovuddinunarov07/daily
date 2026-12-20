@@ -1,31 +1,20 @@
-# Registers a Windows Scheduled Task to auto-start Daily Chores Bot on user logon.
+# Starts the bot automatically (hidden) when you log in to Windows.
 $ErrorActionPreference = "Stop"
 
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$PythonExe = (Get-Command python).Source
-$TaskName = "DailyChoresTelegramBot"
+$Python = (Get-Command pythonw -ErrorAction SilentlyContinue).Source
+if (-not $Python) { $Python = (Get-Command python).Source }
+$TaskName = "DailyTasksTelegramBot"
 
-$Action = New-ScheduledTaskAction `
-    -Execute $PythonExe `
-    -Argument "-m bot.main" `
-    -WorkingDirectory $ProjectDir
+Unregister-ScheduledTask -TaskName "DailyChoresTelegramBot" -Confirm:$false -ErrorAction SilentlyContinue
 
+$Action = New-ScheduledTaskAction -Execute $Python -Argument "-m bot" -WorkingDirectory $ProjectDir
 $Trigger = New-ScheduledTaskTrigger -AtLogOn
-$Settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -RestartCount 5 `
-    -RestartInterval (New-TimeSpan -Minutes 1) `
-    -ExecutionTimeLimit ([TimeSpan]::Zero)
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
 
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Action $Action `
-    -Trigger $Trigger `
-    -Settings $Settings `
-    -Description "Runs Daily Chores Telegram Bot in the background on logon." `
-    -Force | Out-Null
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings `
+    -Description "Daily Tasks Telegram Bot" -Force | Out-Null
 
-Write-Host "Scheduled task '$TaskName' registered successfully." -ForegroundColor Green
-Write-Host "To start it immediately: Start-ScheduledTask -TaskName '$TaskName'"
-Write-Host "To remove it later:      Unregister-ScheduledTask -TaskName '$TaskName' -Confirm:`$false"
+Write-Host "Registered '$TaskName'. Start now: Start-ScheduledTask -TaskName '$TaskName'" -ForegroundColor Green
+Write-Host "Remove: Unregister-ScheduledTask -TaskName '$TaskName' -Confirm:`$false"

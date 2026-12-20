@@ -1,3 +1,1 @@
-"""Daily Chores Telegram Bot package."""
-
-__version__ = "1.0.0"
+"""Daily tasks Telegram bot synced with Google Sheets (stdlib only, low RAM)."""

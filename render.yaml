@@ -1,35 +1,25 @@
 services:
   - type: web
-    name: daily-chores-bot
+    name: daily-tasks-bot
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: python -m bot.main
+    startCommand: python -m bot
     healthCheckPath: /healthz
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
+      - key: OWNER_CHAT_ID
+        value: "6142236960"
       - key: GOOGLE_SHEET_URL
         value: "https://docs.google.com/spreadsheets/d/1pQ2OwlNzLcW_gwh1IdKOMnhymt7m1xwp4vISUKY5m3A/edit?usp=sharing"
       - key: GOOGLE_SHEET_GID
         value: "1001"
-      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+      - key: APPS_SCRIPT_URL
         sync: false
-      - key: ALLOWED_CHAT_IDS
+      - key: APPS_SCRIPT_SECRET
         sync: false
       - key: TIMEZONE
         value: Asia/Tashkent
-      - key: TASK_REMINDER_START
-        value: "07:00"
-      - key: TASK_REMINDER_END
-        value: "23:00"
-      - key: TASK_REMINDER_INTERVAL
-        value: "60"
-      - key: CHECKIN_TIME
-        value: "23:30"
       - key: FORCE_IPV4
         value: "true"
-      - key: GOOGLE_APPS_SCRIPT_URL
-        sync: false
-      - key: GOOGLE_APPS_SCRIPT_SECRET
-        sync: false
